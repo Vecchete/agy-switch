@@ -1,0 +1,164 @@
+# agy-switch
+
+Keep several accounts and keys for the Antigravity CLI (`agy`) on one Linux machine, and switch the one agy uses
+with one command. Google sign-ins, Gemini API keys and the keys of LLM gateways such as LiteLLM are all accounts,
+and nothing else changes: the same `~/.gemini`, the same settings, rules, MCP servers and conversations for every
+account.
+
+```text
+$ agy-switch personal
+agy uses personal from its next session.
+```
+
+agy-switch is an independent project. It is not made or endorsed by Google. It works on the files where agy keeps
+its sign-in and its settings, so an update of agy can break it. [Compatibility](#compatibility) lists the versions
+it was tested with.
+
+## Contents
+
+- [Why](#why)
+- [Features](#features)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Usage](#usage)
+- [What a switch changes](#what-a-switch-changes)
+- [Groups](#groups)
+- [Rotation](#rotation)
+- [Your data](#your-data)
+- [For programs](#for-programs)
+- [Limitations](#limitations)
+- [Compatibility](#compatibility)
+- [Uninstall](#uninstall)
+- [Tests](#tests)
+- [License](#license)
+
+## Why
+
+agy keeps one Google sign-in per home and has no command to sign in or out: changing accounts means deleting its
+token file and going through its first-run menu again. agy-switch keeps every account signed in and swaps only
+the sign-in.
+
+## Features
+
+- One command switches agy, from any folder. New agy sessions take the new account.
+- Sign-ins happen beside the one in use, in a home of their own, never over it.
+- The sign-in agy renews goes back to the account it belongs to, told by its Google account.
+- `list` shows what each account has left: the 5-hour and weekly buckets of each family of models, as
+  `agy usage` shows them, for a Google sign-in; its budget for a gateway key. Each account is read in a home of
+  its own, which also keeps its sign-in alive.
+- Rotation, once you turn it on: when a family of models of the account in use is used up, agy moves to the next
+  account with room, in the order you set. The 5-hour limit counts, unless you say otherwise.
+- Groups, for keys that belong together, and a JSON interface for programs that drive it.
+- No key or token is ever printed or put on a command line.
+
+## Requirements
+
+- Linux, Python 3.8 or later, and agy, with `agy` in the `PATH`.
+- agy keeping its sign-in in its token file, `~/.gemini/antigravity-cli/antigravity-oauth-token`. Where a desktop
+  keyring holds it instead, agy-switch cannot see it: see [Limitations](#limitations).
+- A systemd user session for the background timers. Without one, everything else works: rotation then acts when
+  `agy-switch watch` runs.
+
+## Install
+
+```bash
+git clone https://github.com/Vecchete/agy-switch.git
+cd agy-switch
+./install.sh
+```
+
+It installs `~/.local/bin/agy-switch` (a link into `~/.local/share/agy-switch/`), the bash completion and two
+systemd user timers, no system package, and needs no root. To update, pull and run it again: it copies only what
+changed, and never touches your accounts. `./install.sh --check` lists what differs and changes nothing.
+
+## Quick start
+
+```bash
+agy-switch                      # the sign-in agy has now is kept, as an account named after its e-mail
+agy-switch login --name work    # sign in to another Google account: open the page, paste the code
+agy-switch work                 # switch to it
+agy-switch auto on              # move on by itself when an account has no room left
+```
+
+## Usage
+
+| Command | What it does |
+|---|---|
+| `agy-switch` | the accounts, the one in use marked `*`, with what each has left |
+| `agy-switch NAME`, `use NAME` | switch agy to NAME |
+| `login [--name N] [--switch]` | sign in with Google, here: open the page it shows, paste the code |
+| `login --renew NAME` | sign in again to an account whose sign-in ended |
+| `add --method api-key [--name N]` | keep a Gemini API key, read from standard input |
+| `add --method gateway-key --field base_url=URL` | keep a gateway key |
+| `renew NAME` | give a key account its new key, from standard input |
+| `rename NAME NEW`, `delete NAME` | rename, or forget an account here; nothing is revoked |
+| `order NAME...`, `order --by-kind` | the order rotation follows |
+| `auto on\|off`, `auto 5-hour on\|off` | rotation, and whether the 5-hour limit counts for it |
+| `group`, `group use G`, `group move NAME G` | see [Groups](#groups) |
+| `list --refresh` | read the limits now, no more often than once a minute |
+
+## What a switch changes
+
+- A Google sign-in: agy's token file, written in place as agy writes it, its mode kept and a link followed.
+- A key: a block of agy-switch's own in `~/.bashrc` and `~/.profile`, which exports `GEMINI_API_KEY`, and
+  `GOOGLE_GEMINI_BASE_URL` for a gateway, the rest of each profile left byte for byte as it was; and
+  `"modelProvider": "gemini"` in agy's `settings.json`, which agy needs to take a key. A switch back to a Google
+  sign-in takes both away again. In the `proxy` group, `modelProvider` is left to whoever set up the gateway.
+
+A key reaches agy through the environment, so new terminals take it at once, and an open one after
+`source ~/.bashrc`. An agy session that runs keeps the account it started with: restart it to move.
+
+## Groups
+
+Every account is in one group, `own` unless you say otherwise. One group is active: agy uses an account of it, and
+rotation moves only within it. `group use G` switches to group G; a group without an account is refused.
+
+## Rotation
+
+`agy-switch auto on` turns it on for the active group, and a timer looks every 5 minutes. When a family of models of
+the account in use has no room left in its week, or in its 5 hours unless `auto 5-hour off`, agy moves to the first
+account with room, in your order or by kind. It never leaves an account that has room.
+
+## Your data
+
+Everything stays in `~/.agy-accounts` (`AGY_SWITCH_HOME`), readable by you alone: a file per account with its
+sign-in or key, the groups and settings, the last limits read, and a home per account where its limits are read.
+agy-switch talks to `generativelanguage.googleapis.com` to check a Gemini key you add and to your gateway; agy
+itself talks to Google to read the limits.
+
+## For programs
+
+Every command takes `--json`: one JSON object on standard output. Exit status 0 done, 1 refused, 2 a wrong call,
+75 busy. A sign-in for programs is `login start`, then `login state FLOW` until it asks for a code, `login input
+FLOW` with the code on standard input, and `login state` until it ends. [docs/protocol.md](docs/protocol.md) has
+the whole contract.
+
+## Limitations
+
+- Where a desktop keyring holds agy's sign-in instead of its token file, agy-switch does not see it.
+- A key in the environment reaches only the shells started after the switch.
+- A running agy session keeps its account until it restarts.
+- The credit of a Gemini API key cannot be read.
+
+## Compatibility
+
+Tested with agy 1.5.26's sign-in on Ubuntu 24.04, the rest with a stand-in agy on Ubuntu 22.04, 24.04 and 26.04,
+and Debian 12 and 13.
+
+## Uninstall
+
+```bash
+./install.sh --remove
+```
+
+The accounts stay in `~/.agy-accounts`. Remove that folder too to forget them.
+
+## Tests
+
+The suites run in throwaway containers, never on your machine: `tests/run.sh` or `tests/run.sh 24.04`.
+`tests/run-mutants.sh` breaks one guard at a time and checks that a test catches each.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

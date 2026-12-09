@@ -1,0 +1,10 @@
+[Unit]
+Description=agy-switch: keep the agy sign-ins that wait from growing too old
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=12h
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

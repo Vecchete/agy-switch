@@ -1,0 +1,6 @@
+[Unit]
+Description=agy-switch: one look of rotation at the agy accounts
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agy-switch watch

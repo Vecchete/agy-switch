@@ -1,0 +1,326 @@
+"""agy-switch end to end: each test runs the command in a home of its own, as a person or a program would."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import time
+import unittest
+
+from support import Rig, family, token_for
+
+PROFILE = "# my own profile\nexport PATH=$HOME/bin:$PATH\n"
+
+
+def gemini_key(which: str) -> str:
+    """A made-up Gemini API key."""
+    return "AIza" + which * 35
+
+
+def team(which: str) -> str:
+    """A made-up gateway key of team *which*."""
+    return f"team-{which}-key-" + "0" * 7
+
+
+class Adoption(Rig):
+    def test_the_sign_in_agy_has_is_kept_at_the_first_run(self):
+        self.set_token(token_for("ana@example.com"))
+        listed = self.call("list")
+        account = listed["accounts"][0]
+        self.assertEqual((account["name"], account["kind"], account["detail"], account["logo"]),
+                         ("ana", "login", "ana@example.com", "gemini"))
+        self.assertTrue(account["active"])
+        self.assertIn("kept as ana", " ".join(listed["notes"]))
+        self.assertEqual(self.call("list")["notes"], [])
+
+    def test_a_key_in_the_switchs_block_is_what_agy_uses(self):
+        self.set_token(token_for("ana@example.com"))
+        (self.home / ".bashrc").write_text(PROFILE + "\n# >>> agy-switch >>>\nexport GEMINI_API_KEY='"
+                                           + team("a") + "'\nexport GOOGLE_GEMINI_BASE_URL='https://gw.example.com'\n"
+                                           "# <<< agy-switch <<<\n")
+        listed = self.accounts()
+        self.assertEqual(listed["gateway"]["kind"], "gateway-key")
+        self.assertTrue(listed["gateway"]["active"])
+        self.assertFalse(listed["ana"]["active"])
+
+
+class Switching(Rig):
+    def setUp(self):
+        super().setUp()
+        (self.home / ".bashrc").write_text(PROFILE)
+        (self.home / ".profile").write_text(PROFILE)
+        (self.agy_dir / "settings.json").write_text(json.dumps({"theme": "dark"}, indent=2))
+        self.set_token(token_for("ana@example.com"))
+        self.call("list")
+        self.set_token(token_for("bob@example.com"))
+        self.call("list")
+
+    def test_use_writes_the_token_file_in_place(self):
+        inode = self.token_path.stat().st_ino
+        self.assertTrue(self.call("use", "ana")["changed"])
+        self.assertEqual(self.token()["id_token_email"], "ana@example.com")
+        self.assertEqual(self.token_path.stat().st_ino, inode, "agy's file is written in place")
+        self.assertEqual(stat.S_IMODE(self.token_path.stat().st_mode), 0o600)
+        self.assertFalse(self.call("use", "ana")["changed"])
+
+    def test_a_key_goes_to_the_profiles_and_a_sign_in_takes_it_away(self):
+        self.call("add", "--method", "api-key", "--name", "ci", "--switch", stdin=gemini_key("k") + "\n")
+        for profile in (".bashrc", ".profile"):
+            text = (self.home / profile).read_text()
+            self.assertTrue(text.startswith(PROFILE))
+            self.assertIn(f"export GEMINI_API_KEY={gemini_key('k')}\n", text)
+            self.assertNotIn("GOOGLE_GEMINI_BASE_URL", text)
+        self.assertEqual(self.settings(), {"theme": "dark", "modelProvider": "gemini"})
+        self.assertEqual(self.token()["id_token_email"], "bob@example.com", "the token file stays")
+        self.call("use", "ana")
+        for profile in (".bashrc", ".profile"):
+            self.assertEqual((self.home / profile).read_text(), PROFILE, "the profile is as it was, byte for byte")
+        self.assertEqual(self.settings(), {"theme": "dark"})
+
+    def test_a_proxy_key_leaves_the_model_provider_to_its_owner(self):
+        self.vendor.budgets[team("p")] = {"spend": 1, "max_budget": None}
+        self.call("add", "--method", "gateway-key", "--name", "proxy-a", "--group", "proxy", "--field",
+                  f"base_url={self.vendor.url}", stdin=team("p") + "\n")
+        self.call("group", "use", "proxy")
+        self.assertIn("GOOGLE_GEMINI_BASE_URL=", (self.home / ".bashrc").read_text())
+        self.assertEqual(self.settings(), {"theme": "dark"})
+
+    def test_a_profile_behind_a_link_stays_a_link(self):
+        real = self.base / "dotfiles" / "bashrc"
+        real.parent.mkdir()
+        real.write_text(PROFILE)
+        (self.home / ".bashrc").unlink()
+        (self.home / ".bashrc").symlink_to(real)
+        self.call("add", "--method", "api-key", "--name", "ci", "--switch", stdin=gemini_key("k") + "\n")
+        self.assertTrue((self.home / ".bashrc").is_symlink())
+        self.assertIn("GEMINI_API_KEY", real.read_text())
+
+    def test_an_unknown_account_is_refused_and_nothing_changes(self):
+        before = self.token_path.read_bytes()
+        self.assertEqual(self.call("use", "carol", status=1)["error"]["code"], "not-found")
+        self.assertEqual(self.token_path.read_bytes(), before)
+
+    def test_delete_refuses_the_account_in_use_and_forgets_another(self):
+        self.assertEqual(self.call("delete", "bob", status=1)["error"]["code"], "active")
+        self.call("delete", "ana")
+        self.assertEqual(sorted(self.accounts()), ["bob"])
+
+    def test_another_switch_running_answers_busy(self):
+        self.hold(self.store / ".lock")
+        self.assertEqual(self.call("use", "ana", status=75, env={"AGY_SWITCH_LOCK_WAIT": "0.5"})["error"]["code"],
+                         "busy")
+
+    def test_a_running_agy_is_told_about(self):
+        session = subprocess.Popen(["agy", "60"], executable="/bin/sleep")
+        self.addCleanup(session.wait)
+        self.addCleanup(session.kill)
+        answer = self.call("use", "ana")
+        self.assertIn("1 agy session", " ".join(answer["notes"]))
+
+
+class Keys(Rig):
+    def test_a_gemini_key_is_checked_with_the_vendor(self):
+        self.call("add", "--method", "api-key", "--name", "ci", stdin=gemini_key("k") + "\n")
+        self.assertIn(("GET", "/v1beta/models", gemini_key("k")), self.vendor.requests)
+
+    def test_a_refused_key_is_not_kept(self):
+        self.vendor.bad_keys.add(gemini_key("x"))
+        self.assertEqual(self.call("add", "--method", "api-key", stdin=gemini_key("x") + "\n", status=1)
+                         ["error"]["code"], "refused")
+        self.assertEqual(self.call("list")["accounts"], [])
+
+    def test_a_key_that_does_not_look_right_is_refused(self):
+        for bad in ("not-a-gemini-key-" + "0" * 20, "AIzashort", "AIza with space 000000000000000000000"):
+            self.assertEqual(self.call("add", "--method", "api-key", stdin=bad + "\n", status=1)["error"]["code"],
+                             "invalid")
+
+    def test_a_key_kept_already_names_its_account(self):
+        first = self.call("add", "--method", "api-key", "--name", "ci", stdin=gemini_key("k") + "\n")
+        answer = self.call("add", "--method", "api-key", stdin=gemini_key("k") + "\n", status=1)
+        self.assertEqual((answer["error"]["code"], answer["error"]["account"]), ("exists", first["account"]))
+        self.assertEqual(len([r for r in self.vendor.requests if r[1].endswith("/models")]), 1)
+
+    def test_a_gateway_key_shows_its_budget(self):
+        self.vendor.budgets[team("b")] = {"spend": 12.5, "max_budget": 50}
+        self.call("add", "--method", "gateway-key", "--name", "team-b", "--field", f"base_url={self.vendor.url}",
+                  stdin=team("b") + "\n")
+        self.assertEqual(self.accounts("--refresh")["team-b"]["budget"]["spent"], 12.5)
+
+    def test_renew_gives_the_key_account_its_new_key(self):
+        self.call("add", "--method", "api-key", "--name", "ci", "--switch", stdin=gemini_key("k") + "\n")
+        self.call("renew", "ci", stdin=gemini_key("n") + "\n")
+        self.assertIn(gemini_key("n"), (self.home / ".bashrc").read_text())
+        self.assertNotIn(gemini_key("k"), (self.home / ".bashrc").read_text())
+
+
+class Usage(Rig):
+    def setUp(self):
+        super().setUp()
+        self.set_token(token_for("ana@example.com"))
+        self.call("list")
+        self.set_token(token_for("bob@example.com"))
+        self.call("list")
+
+    def test_each_account_is_read_in_its_own_home_and_its_renewal_kept(self):
+        self.usage("ana@example.com", family("Gemini Models", 0.9, 0.5))
+        self.usage("bob@example.com", family("Gemini Models", 0.2, 0.4))
+        live = self.token_path.read_bytes()
+        listed = self.accounts("--refresh")
+        self.assertEqual([limit["used"] for limit in listed["ana"]["limits"]], [10.0, 50.0])
+        self.assertEqual(listed["ana"]["limits"][0]["label"], "Gemini · 5-hour limit")
+        self.assertEqual([limit["used"] for limit in listed["bob"]["limits"]], [80.0, 60.0])
+        homes = {call["home"] for call in self.calls() if call["argv"] == ["usage", "--json"]}
+        self.assertEqual(homes, {str(self.home), str(self.store / ".homes" / self.kept("ana")["id"])})
+        self.assertNotEqual(self.token_path.read_bytes(), live, "agy renewed bob's in place")
+        self.assertEqual(self.kept("ana")["auth"]["token"]["access_token"], "ya29.access-ana-2")
+        self.assertEqual(self.token()["id_token_email"], "bob@example.com")
+
+    def test_agy_reads_without_the_shells_key_or_keyring(self):
+        self.usage("bob@example.com", family("Gemini Models", 0.9, 0.9))
+        self.call("list", "--refresh")
+        reads = [call for call in self.calls() if call["argv"] == ["usage", "--json"]]
+        self.assertTrue(reads)
+        self.assertTrue(all(call["key"] is None and call["dbus"] is None for call in reads))
+
+    def test_a_family_used_up_moves_rotation_on(self):
+        self.usage("bob@example.com", family("Gemini Models", 0.5, 0.5), family("Claude and GPT Models", 0.5, 0.5))
+        self.usage("ana@example.com", family("Gemini Models", 0.9, 0.9), family("Claude and GPT Models", 0.9, 0.9))
+        self.call("auto", "on")
+        self.assertEqual(self.token()["id_token_email"], "bob@example.com")
+        self.usage("bob@example.com", family("Gemini Models", 0.5, 0.5), family("Claude and GPT Models", None, 0.5))
+        answer = self.call("watch", env=self.later())
+        self.assertTrue(answer["changed"], answer)
+        self.assertEqual(self.token()["id_token_email"], "ana@example.com")
+        listed = self.accounts()
+        self.assertEqual(listed["bob"]["state"], "no-room")
+        self.assertEqual(listed["bob"]["words"], "Claude and GPT · 5-hour limit reached")
+
+    def test_without_the_5_hour_limit_only_the_week_counts(self):
+        self.usage("bob@example.com", family("Gemini Models", 0.9, 0.9))
+        self.usage("ana@example.com", family("Gemini Models", 0.9, 0.9))
+        self.call("auto", "on")
+        self.call("auto", "5-hour", "off")
+        self.usage("bob@example.com", family("Gemini Models", None, 0.5))
+        self.assertFalse(self.call("watch", env=self.later())["changed"])
+        self.usage("bob@example.com", family("Gemini Models", None, None))
+        self.assertTrue(self.call("watch", env=self.later(140))["changed"])
+
+    def test_rotation_never_leaves_an_account_with_room(self):
+        self.call("order", "ana", "bob")
+        self.call("auto", "on")
+        self.usage("bob@example.com", family("Gemini Models", 0.9, 0.9))
+        self.usage("ana@example.com", family("Gemini Models", 0.9, 0.9))
+        self.assertFalse(self.call("watch", env=self.later())["changed"])
+        self.assertEqual(self.token()["id_token_email"], "bob@example.com")
+
+    def test_a_failed_reading_says_so_and_keeps_the_last(self):
+        listed = self.accounts("--refresh")
+        self.assertEqual(listed["ana"]["reading"]["error"], "quota unavailable")
+
+
+class SignIn(Rig):
+    def state(self, flow_id: str) -> dict:
+        return self.call("login", "state", flow_id)["flow"]
+
+    def wait_state(self, flow_id: str, wanted: str) -> dict:
+        return self.wait_for(lambda: (lambda s: s if s["state"] == wanted else None)(self.state(flow_id)))
+
+    def test_a_google_sign_in_takes_the_pasted_code_and_leaves_agy_alone(self):
+        self.set_token(token_for("bob@example.com"))
+        self.call("list")
+        before = self.token_path.read_bytes()
+        (self.fake / "email").write_text("ana@example.com")
+        flow = self.call("login", "start", "--name", "work")["flow"]
+        shown = self.wait_state(flow["id"], "enter-code")
+        self.assertTrue(shown["url"].startswith("https://accounts.google.com/o/oauth2/auth?"))
+        self.call("login", "input", flow["id"], stdin="WRONG\n")
+        retry = self.wait_for(lambda: (lambda s: s if s["state"] == "enter-code" and "did not take" in s["words"]
+                                       else None)(self.state(flow["id"])))
+        self.assertTrue(retry["url"])
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        done = self.wait_state(flow["id"], "done")
+        self.assertEqual(done["account"], self.kept("work")["id"])
+        self.assertEqual(self.token_path.read_bytes(), before, "the sign-in in use is never touched")
+        homes = {call["home"] for call in self.calls() if call["argv"] == []}
+        self.assertNotIn(str(self.home), homes)
+        self.wait_for(lambda: not any((self.store / ".flows").glob("*/home")))
+
+    def test_with_switch_the_new_account_is_used(self):
+        (self.fake / "email").write_text("ana@example.com")
+        flow = self.call("login", "start", "--switch")["flow"]
+        self.wait_state(flow["id"], "enter-code")
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        self.wait_state(flow["id"], "done")
+        self.assertEqual(self.token()["id_token_email"], "ana@example.com")
+
+    def test_a_code_is_refused_when_none_is_asked(self):
+        (self.fake / "email").write_text("ana@example.com")
+        flow = self.call("login", "start")["flow"]
+        self.wait_state(flow["id"], "enter-code")
+        self.call("login", "cancel", flow["id"])
+        self.assertEqual(self.call("login", "input", flow["id"], stdin="GOOD-CODE\n", status=1)["error"]["code"],
+                         "invalid")
+
+    def test_one_sign_in_at_a_time(self):
+        flow = self.call("login", "start")["flow"]
+        self.assertEqual(self.call("login", "start", status=1)["error"]["code"], "in-progress")
+        self.call("login", "cancel", flow["id"])
+        self.call("login", "start")
+
+    def test_a_renewal_must_be_the_same_account(self):
+        self.set_token(token_for("ana@example.com"))
+        self.call("list")
+        (self.fake / "email").write_text("bob@example.com")
+        flow = self.call("login", "start", "--renew", "ana")["flow"]
+        self.wait_state(flow["id"], "enter-code")
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        failed = self.wait_state(flow["id"], "failed")
+        self.assertIn("bob@example.com", failed["words"])
+
+    def test_a_sign_in_ends_when_its_time_is_up(self):
+        flow = self.call("login", "start")["flow"]
+        expired = self.call("login", "state", flow["id"], env={"AGY_SWITCH_NOW": str(time.time() + 16 * 60)})
+        self.assertEqual(expired["flow"]["state"], "expired")
+
+
+class Groups(Rig):
+    def setUp(self):
+        super().setUp()
+        self.set_token(token_for("ana@example.com"))
+        self.call("list")
+        self.vendor.budgets[team("p")] = {"spend": 1, "max_budget": None}
+        self.call("add", "--method", "gateway-key", "--name", "proxy-a", "--group", "proxy", "--field",
+                  f"base_url={self.vendor.url}", stdin=team("p") + "\n")
+
+    def test_group_use_switches_to_the_group_and_back(self):
+        self.call("group", "use", "proxy")
+        self.assertIn(team("p"), (self.home / ".bashrc").read_text())
+        self.call("group", "use", "own")
+        self.assertNotIn(team("p"), (self.home / ".bashrc").read_text())
+        self.assertFalse(self.call("group", "use", "own")["changed"])
+
+    def test_an_empty_group_is_refused(self):
+        self.assertEqual(self.call("group", "use", "spare", status=1)["error"]["code"], "empty")
+
+
+class Envelope(Rig):
+    def test_protocol(self):
+        answer = self.call("protocol")
+        self.assertEqual((answer["versions"], answer["tool"]["harness"]), ([1], "agy"))
+        self.assertEqual({method["flow"] for method in answer["methods"]}, {"code", "secret"})
+
+    def test_a_wrong_call_exits_2(self):
+        for args in (("list", "extra"), ("--nonsense",), ("use",), ("auto", "maybe")):
+            self.assertEqual(self.call(*args, status=2)["error"]["code"], "usage")
+
+    def test_a_person_reads_a_list(self):
+        self.set_token(token_for("ana@example.com"))
+        done = self.run_switch()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("* ana", done.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

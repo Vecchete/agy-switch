@@ -1,0 +1,6 @@
+[Unit]
+Description=agy-switch: renew the agy sign-ins that wait for it
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agy-switch refresh

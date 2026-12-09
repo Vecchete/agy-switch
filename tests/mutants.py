@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Breaks one guard at a time and runs the tests that must catch it. A mutant that stays green is a guard no test
+holds. Run it in a test container (tests/run-mutants.sh), never on the machine itself.
+
+Usage: tests/mutants.py [-j JOBS] [NAME...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# (name, file, text of the file, what replaces it, the tests that must fail)
+MUTANTS = [
+    ("waiting-sign-in-not-kept", "agy_switch/live.py",
+     "        if login_account is None and block is not None:", "        if False:", "test_switch.Adoption"),
+    ("copy-back-by-active", "agy_switch/live.py",
+     "        login_account = store.find_by_key(login.key)\n",
+     "        login_account = next((found for found in store.accounts() if found[\"id\"] == store.group(store.state(), store.state()[\"active_group\"]).get(\"active\")), None)\n",
+     "test_switch.Usage test_switch.Adoption"),
+    ("token-not-in-place", "agy_switch/live.py",
+     "        writes.append((files.token_path(), json.dumps(auth).encode(\"utf-8\"), 0o600))",
+     "        writes.append((files.token_path(), json.dumps(auth).encode(\"utf-8\"), None))", "test_switch.Switching"),
+    ("profile-rest-changed", "agy_switch/live.py",
+     "    if text and not text.endswith(\"\\n\"):\n        text += \"\\n\"\n    return text + (\"\\n\" if text else \"\") + block",
+     "    return text.rstrip() + \"\\n\" + block", "test_switch.Switching"),
+    ("proxy-takes-the-model-provider", "agy_switch/live.py",
+     "    owns_provider = account.get(\"group\") != \"proxy\"", "    owns_provider = True", "test_switch.Switching"),
+    ("no-model-provider-for-a-key", "agy_switch/live.py",
+     "        provider = \"gemini\"", "        provider = None", "test_switch.Switching"),
+    ("sign-in-in-the-real-home", "agy_switch/signin.py",
+     "        console = Console([program], daemon.child_env(HOME=str(base), **_SSH), str(base))",
+     "        console = Console([program], daemon.child_env(**_SSH), str(base))", "test_switch.SignIn"),
+    ("code-taken-when-none-is-asked", "agy_switch/signin.py",
+     "    if state.get(\"state\") != \"enter-code\":", "    if False:", "test_switch.SignIn"),
+    ("two-sign-ins", "agy_switch/signin.py",
+     "    if under_way(store):\n        raise Refused(\"in-progress\"", "    if False:\n        raise Refused(\"in-progress\"",
+     "test_switch.SignIn"),
+    ("sign-in-never-expires", "agy_switch/signin.py",
+     "        if now() > float(state.get(\"expires_at\") or 0) + 30:", "        if False:", "test_switch.SignIn"),
+    ("renewal-of-another-account", "agy_switch/signin.py",
+     "            if account.get(\"key\") != identity.key:", "            if False:", "test_switch.SignIn"),
+    ("a-refused-code-ends-the-sign-in", "agy_switch/signin.py",
+     "            if got and not console.exited():\n                words =",
+     "            if False:\n                words =", "test_switch.SignIn"),
+    ("keyring-inherited", "agy_switch/daemon.py",
+     "_DROPPED = (\"GEMINI_API_KEY\", \"GOOGLE_API_KEY\", \"GOOGLE_GEMINI_BASE_URL\", \"DBUS_SESSION_BUS_ADDRESS\")",
+     "_DROPPED = (\"GOOGLE_API_KEY\",)", "test_switch.Usage"),
+    ("renewal-not-kept", "agy_switch/usage.py",
+     "        account[\"auth\"] = renewed\n        store.save(account)\n", "", "test_switch.Usage"),
+    ("read-in-the-live-home", "agy_switch/usage.py",
+     "    if active:\n        return parse_usage(_agy_usage(files.home()))",
+     "    if True:\n        return parse_usage(_agy_usage(files.home()))", "test_switch.Usage"),
+    ("a-family-ignored", "agy_switch/rotation.py",
+     "        if used is None or used < 100 or not (_long(label) or five_hour):",
+     "        if used is None or used < 100 or \"Claude\" in label or not (_long(label) or five_hour):",
+     "test_switch.Usage"),
+    ("five-hour-ignored", "agy_switch/rotation.py",
+     "not (_long(label) or five_hour):", "not _long(label):", "test_switch.Usage"),
+    ("five-hour-always", "agy_switch/rotation.py",
+     "not (_long(label) or five_hour):", "False:", "test_switch.Usage"),
+    ("switch-with-room", "agy_switch/ops.py",
+     "    if current is not None and rotation.room(current, found.get(current[\"id\"], {}),",
+     "    if False and rotation.room(current, found.get(current[\"id\"], {}),", "test_switch.Usage"),
+    ("empty-group-taken", "agy_switch/ops.py",
+     "    if not accounts:\n        raise Refused(\"empty\"", "    if False:\n        raise Refused(\"empty\"",
+     "test_switch.Groups"),
+    ("active-deleted", "agy_switch/ops.py",
+     "    if live_id(store) == account[\"id\"]:\n        raise Refused(\"active\"",
+     "    if False:\n        raise Refused(\"active\"", "test_switch.Switching"),
+    ("same-key-asked-twice", "agy_switch/ops.py",
+     "    existing = store.find_by_key(identity.key)\n    if existing is not None:\n        raise Refused(\"exists\"",
+     "    existing = None\n    if existing is not None:\n        raise Refused(\"exists\"", "test_switch.Keys"),
+    ("key-not-checked", "agy_switch/ops.py",
+     "    \"\"\"Asks the vendor or the gateway whether it knows the key: a refusal refuses it, silence lets it in.\"\"\"\n",
+     "    \"\"\"Asks the vendor or the gateway whether it knows the key: a refusal refuses it, silence lets it in.\"\"\"\n    return\n",
+     "test_switch.Keys"),
+    ("words-on-stdout", "agy_switch/cli.py",
+     "    if as_json:\n        answer = {\"protocol\": PROTOCOL, \"ok\": True}",
+     "    if as_json:\n        print(\"done\")\n        answer = {\"protocol\": PROTOCOL, \"ok\": True}",
+     "test_switch.Envelope"),
+]
+
+
+def run(mutant: tuple[str, str, str, str, str]) -> tuple[str, bool, str]:
+    name, target, old, new, tests = mutant
+    work = Path(tempfile.mkdtemp(prefix=f"mutant-{name}-"))
+    try:
+        for part in ("bin", "agy_switch", "tests"):
+            shutil.copytree(ROOT / part, work / part)
+        path = work / target
+        text = path.read_text()
+        if text.count(old) != 1:
+            return name, False, f"the text to break is found {text.count(old)} times in {target}"
+        path.write_text(text.replace(old, new))
+        done = subprocess.run([sys.executable, "-m", "unittest", *tests.split()], cwd=work / "tests",
+                              capture_output=True, text=True, timeout=900,
+                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        killed = done.returncode != 0
+        return name, killed, "" if killed else "its tests stay green"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-j", type=int, default=4)
+    parser.add_argument("names", nargs="*")
+    options = parser.parse_args()
+    chosen = [mutant for mutant in MUTANTS if not options.names or mutant[0] in options.names]
+    survivors = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=options.j) as pool:
+        for name, killed, why in pool.map(run, chosen):
+            print(f"{'killed  ' if killed else 'SURVIVED'} {name}{': ' + why if why else ''}", flush=True)
+            survivors += not killed
+    print(f"{len(chosen) - survivors} of {len(chosen)} mutants killed")
+    return 1 if survivors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
