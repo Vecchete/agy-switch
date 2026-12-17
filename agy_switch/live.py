@@ -15,6 +15,7 @@ is kept as a new account of the active group.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -47,12 +48,12 @@ def read_token() -> dict[str, Any] | None:
 
 
 def move_aside(keep: str) -> None:
-    """Every sign-in file of agy's but *keep* in the live home goes to `<name>.agy-switch-away`, never deleted: agy
-    reads one name, and the one just written must be it. The account the file belonged to was saved by the sync that
-    runs before any switch, as far as agy's own choice of name goes."""
-    for name in files.AUTH_NAMES:
+    """Every sign-in file of agy's but *keep* and its companions in the live home goes to
+    `<name>.agy-switch-away`, never deleted: agy reads one name, and the one just written must be it. The account the
+    file belonged to was saved by the sync that runs before any switch, as far as agy's own choice of name goes."""
+    for name in files.every_auth_name():
         path = files.auth_file(None, name)
-        if name != keep and (path.exists() or path.is_symlink()):
+        if name != keep and name not in files.COMPANIONS.get(keep, ()) and (path.exists() or path.is_symlink()):
             try:
                 os.replace(path, path.with_name(path.name + files.AWAY))
             except OSError as exc:
@@ -141,15 +142,25 @@ def sync(store: Store) -> list[str]:
     notes: list[str] = []
     found = read_auth()
     name, token = found if found else (files.LEGACY_NAME, None)
+    extra = files.read_companions(None, name)
+    onboarding = files.read_onboarding()
+    name = files.written_name(name)
     login = describe_login(token)
     login_account = None
     block = read_block()
     if login is not None:
         login_account = store.find_by_key(login.key)
         if login_account is not None and (login_account.get("auth") != token
-                                          or login_account.get("auth_name", files.LEGACY_NAME) != name):
+                                          or login_account.get("auth_name", files.LEGACY_NAME) != name
+                                          or (login_account.get("auth_extra") or {}) != extra
+                                          or login_account.get("title") != login.title
+                                          or (onboarding and login_account.get("onboarding") != onboarding)):
             login_account["auth"] = token
             login_account["auth_name"] = name
+            login_account["auth_extra"] = extra
+            login_account["title"] = login.title
+            if onboarding:
+                login_account["onboarding"] = onboarding
             login_account.pop("signed_out", None)
             store.save(login_account)
         if login_account is None and block is not None:
@@ -157,7 +168,9 @@ def sync(store: Store) -> list[str]:
             wanted = login.email.split("@")[0] if login.email else "google"
             login_account = store.add({"name": store.free_name(wanted), "group": store.state()["active_group"],
                                        "kind": "login", "key": login.key, "title": login.title,
-                                       "detail": login.detail, "email": login.email, "auth": token, "auth_name": name,
+                                       "detail": login.detail, "email": login.email, "auth": token,
+                                       "auth_name": name, "auth_extra": extra,
+                                       **({"onboarding": onboarding} if onboarding else {}),
                                        "added_at": now()})
             notes.append(f"agy's sign-in was no account kept here: it is kept as {login_account['name']}.")
     state = store.state()
@@ -176,7 +189,8 @@ def sync(store: Store) -> list[str]:
             wanted = login.email.split("@")[0] if login.email else "google"
             account = store.add({"name": store.free_name(wanted), "group": state["active_group"], "kind": "login",
                                  "key": login.key, "title": login.title, "detail": login.detail,
-                                 "email": login.email, "auth": token, "auth_name": name, "added_at": now()})
+                                 "email": login.email, "auth": token, "auth_name": name, "auth_extra": extra,
+                                 **({"onboarding": onboarding} if onboarding else {}), "added_at": now()})
             notes.append(f"agy's sign-in was no account kept here: it is kept as {account['name']}.")
     else:
         return notes
@@ -208,8 +222,14 @@ def put(account: dict[str, Any]) -> None:
     owns_provider = account.get("group") != "proxy"
     writes: list[tuple[Any, bytes, int | None]] = []
     if account.get("kind") == "login":
-        name = str(account.get("auth_name") or files.LEGACY_NAME)
+        name = files.written_name(str(account.get("auth_name") or files.LEGACY_NAME))
+        kept = account.get("auth_extra") or {}
         writes.append((files.auth_file(None, name), json.dumps(auth).encode("utf-8"), 0o600))
+        for extra in files.COMPANIONS.get(name, ()):
+            writes.append((files.auth_file(None, extra), base64.b64decode(kept.get(extra, "")), 0o600))
+        onboarding = files.merged_onboarding(None, account.get("onboarding"))
+        if onboarding is not None:
+            writes.append((files.auth_file(None, files.ONBOARDING), onboarding, 0o600))
         block = None
         provider = None
     else:

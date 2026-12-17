@@ -142,10 +142,17 @@ class Rig(unittest.TestCase):
         self.token_path.chmod(0o600)
 
     def token(self) -> dict[str, Any] | None:
-        try:
-            return json.loads(self.token_path.read_text())
-        except FileNotFoundError:
-            return None
+        """The sign-in agy reads: the newest of its file names there is."""
+        unified = "antigravity-cli/antigravity-oauth-token-unified"
+        names = ["antigravity-cli/antigravity-oauth-token"]
+        if (self.home / ".gemini" / (unified + "-session")).exists():
+            names.insert(0, unified)
+        for name in names:
+            try:
+                return json.loads((self.home / ".gemini" / name).read_text())
+            except FileNotFoundError:
+                continue
+        return None
 
     def settings(self) -> dict[str, Any]:
         try:

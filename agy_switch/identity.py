@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .files import AUTH_NAMES, Refused, auth_file, fingerprint, jwt_claims, mask, read_json, readable
+from .files import AUTH_NAMES, COMPANIONS, Refused, auth_file, fingerprint, jwt_claims, mask, read_json, readable
 
 
 @dataclass
@@ -42,6 +42,8 @@ def find_login(base: Path | None = None) -> tuple[str, dict[str, Any]] | None:
     """(name, content) of the sign-in agy has in a home: the first of agy's file names, newest first, that exists
     and holds a login. A file another user owns is Refused, as it cannot be told from a missing one."""
     for name in AUTH_NAMES:
+        if not all(auth_file(base, extra).exists() for extra in COMPANIONS.get(name, ())):
+            continue  # agy opens the unified file only when its companion is there
         path = auth_file(base, name)
         state = readable(path)
         if state is None:
@@ -60,7 +62,9 @@ def describe_login(token: Any) -> Identity | None:
         return None
     email = email_of(token)
     who = email or f"refresh:{fingerprint(refresh_of(token))}"
-    return Identity("login", f"google:{who.lower()}", "Google account", email, email)
+    plan = token.get("tier_display_name")
+    title = plan.strip() if isinstance(plan, str) and plan.strip() else "Google account"
+    return Identity("login", f"google:{who.lower()}", title, email, email)
 
 
 def describe_key(key: str, base_url: str | None) -> Identity:

@@ -258,7 +258,7 @@ class SignIn(Rig):
         flow = self.start_for()
         self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
         done = self.wait_state(flow["id"], "done")
-        self.assertNotIn("plan", done["words"])
+        self.assertFalse((self.fake / "plan-chosen").exists(), done["words"])
         argvs = [call["argv"] for call in self.calls()]
         self.assertIn(["login", "--no-browser"], argvs)
         self.assertNotIn([], argvs)
@@ -316,13 +316,26 @@ class SignIn(Rig):
         self.assertEqual(self.kept("ana")["email"], "ana@example.com")
 
     def test_the_sign_in_is_found_under_each_name_agy_has_used(self):
-        for name in (NEW, NEW_TOP, OLD):
+        for name in (UNI, NEW, NEW_TOP, OLD):
             with self.subTest(name=name):
                 (self.fake / "token-name").write_text(name)
                 flow = self.start_for()
                 self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
                 self.wait_state(flow["id"], "done")
-                self.assertEqual(self.kept("ana")["auth_name"], name)
+                self.assertEqual(self.kept("ana")["auth_name"], UNI if name == UNI else OLD)
+
+    def test_agys_unified_sign_in_is_kept_with_its_companion_title_and_onboarding(self):
+        (self.fake / "as-line").write_text("")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        done = self.wait_state(flow["id"], "done")
+        self.assertEqual(done["words"], "Signed in as ana@example.com, kept as ana (plan: Google AI Pro).")
+        account = self.kept("ana")
+        self.assertEqual(account["auth_name"], UNI)
+        self.assertEqual(account["auth_extra"], {UNI + "-session": ""})
+        self.assertEqual(account["title"], "Google AI Pro")
+        self.assertEqual(account["onboarding"], {"consumerOnboardingComplete": True,
+                                                 "enterpriseOnboardingComplete": False, "onboardingComplete": True})
 
     def test_a_flat_sign_in_is_kept(self):
         (self.fake / "token-shape").write_text("flat")
@@ -334,8 +347,7 @@ class SignIn(Rig):
         self.assertEqual(account["email"], "ana@example.com")
         self.assertEqual(account["auth"]["refresh_token"], "1//refresh-ana")
 
-    def test_with_both_names_the_new_one_is_what_agy_signed_in(self):
-        (self.fake / "token-name").write_text(NEW)
+    def test_with_the_unified_pair_and_a_stale_old_file_the_unified_one_is_what_agy_signed_in(self):
         (self.fake / "also-old").write_text("")
         flow = self.start_for()
         self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
@@ -344,7 +356,6 @@ class SignIn(Rig):
 
     def test_agy_that_signs_in_without_a_plan_prompt_names_its_plan(self):
         (self.fake / "as-line").write_text("")
-        (self.fake / "token-name").write_text(NEW)
         flow = self.start_for()
         self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
         done = self.wait_state(flow["id"], "done")
@@ -357,8 +368,8 @@ class SignIn(Rig):
         flow = self.start_for()
         self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
         failed = self.wait_state(flow["id"], "failed")
-        self.assertEqual(failed["words"], "agy signed in as ana@example.com but kept its sign-in where agy-switch "
-                                          "does not look; its files are kept for a look.")
+        self.assertEqual(failed["words"], "agy signed in as ana@example.com, but agy-switch couldn't find the sign-in "
+                                          "it saved, so nothing was added. agy's files are kept so this can be fixed.")
         self.assertTrue(any(line.startswith(".gemini/somewhere/else-token (") for line in failed["detail"]),
                         failed["detail"])
         kept = self.store / ".flows" / flow["id"] / "kept-home"
@@ -418,6 +429,8 @@ class SignIn(Rig):
         self.assertEqual(expired["flow"]["state"], "expired")
 
 
+UNI = "antigravity-cli/antigravity-oauth-token-unified"
+ONBOARDING = "antigravity-cli/cache/onboarding.json"
 NEW = "antigravity-cli/jetski-standalone-oauth-token"
 NEW_TOP = "jetski-standalone-oauth-token"
 OLD = "antigravity-cli/antigravity-oauth-token"
@@ -426,12 +439,79 @@ OLD = "antigravity-cli/antigravity-oauth-token"
 class AgyFileNames(Rig):
     """agy 1.5.32 saves its sign-in as jetski-standalone-oauth-token; an older agy under the old name."""
 
-    def place(self, name: str, email: str) -> Path:
+    def place(self, name: str, email: str, companion: bool = False) -> Path:
         path = self.home / ".gemini" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(token_for(email)))
         path.chmod(0o600)
+        if companion:
+            path.with_name(path.name + "-session").write_bytes(b"")
         return path
+
+    def two_unified(self) -> None:
+        """ana kept from the unified file and its companion, bob from the old name, bob in use."""
+        self.place(UNI, "ana@example.com", companion=True)
+        self.call("list")
+        for name in (UNI, UNI + "-session"):
+            (self.home / ".gemini" / name).unlink()
+        self.place(OLD, "bob@example.com")
+        self.call("list")
+
+    def give(self, name: str, **fields) -> None:
+        account = self.kept(name)
+        account.update(fields)
+        (self.store / "accounts" / f"{account['id']}.json").write_text(json.dumps(account))
+
+    def test_the_unified_file_and_its_companion_go_and_come_together(self):
+        self.two_unified()
+        self.assertEqual(self.kept("ana")["auth_extra"], {UNI + "-session": ""})
+        self.assertTrue(self.call("use", "ana")["changed"])
+        gemini = self.home / ".gemini"
+        self.assertEqual(json.loads((gemini / UNI).read_text())["id_token_email"], "ana@example.com")
+        self.assertEqual((gemini / (UNI + "-session")).read_bytes(), b"")
+        self.assertEqual(stat.S_IMODE((gemini / (UNI + "-session")).stat().st_mode), 0o600)
+        self.assertFalse((gemini / OLD).exists())
+        self.assertTrue((gemini / (OLD + ".agy-switch-away")).exists())
+        self.assertTrue(self.call("use", "bob")["changed"])
+        self.assertEqual(json.loads((gemini / OLD).read_text())["id_token_email"], "bob@example.com")
+        for name in (UNI, UNI + "-session"):
+            self.assertFalse((gemini / name).exists(), name)
+            self.assertTrue((gemini / (name + ".agy-switch-away")).exists(), name)
+
+    def test_with_the_unified_file_and_the_old_one_the_unified_one_wins(self):
+        self.place(OLD, "bob@example.com")
+        self.place(UNI, "ana@example.com", companion=True)
+        self.assertEqual(list(self.accounts()), ["ana"])
+        self.assertEqual(self.kept("ana")["auth_name"], UNI)
+
+    def test_usage_is_read_with_the_unified_pair(self):
+        self.two_unified()
+        self.usage("ana@example.com", family("Gemini Models", 0.9, 0.5))
+        self.accounts("--refresh")
+        home = self.store / ".homes" / self.kept("ana")["id"] / ".gemini"
+        self.assertTrue((home / UNI).exists())
+        self.assertTrue((home / (UNI + "-session")).exists())
+        self.assertFalse((home / OLD).exists())
+
+    def test_the_onboarding_state_is_written_into_a_home_without_one(self):
+        self.two_unified()
+        state = {"consumerOnboardingComplete": True, "onboardingComplete": True}
+        self.give("ana", onboarding=state)
+        self.call("use", "ana")
+        self.assertEqual(json.loads((self.home / ".gemini" / ONBOARDING).read_text()), state)
+
+    def test_the_onboarding_state_is_merged_never_turning_a_flag_off(self):
+        self.two_unified()
+        self.give("ana", onboarding={"consumerOnboardingComplete": True, "enterpriseOnboardingComplete": False,
+                                     "onboardingComplete": True})
+        path = self.home / ".gemini" / ONBOARDING
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"consumerOnboardingComplete": False, "enterpriseOnboardingComplete": True,
+                                    "extra": 7}))
+        self.call("use", "ana")
+        self.assertEqual(json.loads(path.read_text()), {"consumerOnboardingComplete": True,
+                                                        "enterpriseOnboardingComplete": True, "extra": 7,
+                                                        "onboardingComplete": True})
 
     def two_accounts(self) -> None:
         """ana kept from the new name, bob from the old one, bob in use."""
@@ -441,54 +521,57 @@ class AgyFileNames(Rig):
         self.place(OLD, "bob@example.com")
         self.call("list")
 
-    def test_an_account_kept_from_the_new_name_goes_back_under_it_and_the_other_name_moves_aside(self):
+    def test_an_account_found_under_a_jetski_name_is_written_back_under_the_legacy_name(self):
         self.two_accounts()
-        self.assertEqual(self.kept("ana")["auth_name"], NEW)
-        self.assertEqual(self.kept("bob")["auth_name"], OLD)
+        self.assertEqual(self.kept("ana")["auth_name"], OLD, "agy 1.5.32 never opens the jetski names")
         self.assertTrue(self.call("use", "ana")["changed"])
-        new, old = self.home / ".gemini" / NEW, self.home / ".gemini" / OLD
-        self.assertEqual(json.loads(new.read_text())["id_token_email"], "ana@example.com")
-        self.assertFalse(old.exists(), "agy would read the old name's sign-in only without the new one")
-        self.assertEqual(json.loads(old.with_name(old.name + ".agy-switch-away").read_text())["id_token_email"],
-                         "bob@example.com")
-        self.assertFalse(self.call("use", "ana")["changed"])
-        self.assertTrue(self.call("use", "bob")["changed"])
-        self.assertEqual(json.loads(old.read_text())["id_token_email"], "bob@example.com")
-        self.assertFalse(new.exists())
-        self.assertTrue(new.with_name(new.name + ".agy-switch-away").exists())
+        gemini = self.home / ".gemini"
+        self.assertEqual(json.loads((gemini / OLD).read_text())["id_token_email"], "ana@example.com")
+        self.assertFalse((gemini / NEW).exists())
 
-    def test_with_both_names_the_new_one_is_the_sign_in_in_use(self):
+    def test_a_stray_jetski_file_never_wins_over_the_legacy_one(self):
         self.place(OLD, "bob@example.com")
         self.place(NEW, "ana@example.com")
         listed = self.accounts()
-        self.assertEqual(list(listed), ["ana"])
-        self.assertTrue(listed["ana"]["active"])
+        self.assertEqual(list(listed), ["bob"])
+        self.assertTrue(listed["bob"]["active"])
 
-    def test_the_name_at_the_top_of_gemini_is_found_and_kept(self):
+    def test_the_name_at_the_top_of_gemini_is_found_and_kept_under_the_legacy_name(self):
         self.place(NEW_TOP, "ana@example.com")
         self.accounts()
-        self.assertEqual(self.kept("ana")["auth_name"], NEW_TOP)
+        self.assertEqual(self.kept("ana")["auth_name"], OLD)
 
-    def test_an_account_kept_before_names_were_told_is_written_under_the_old_name(self):
+    def test_an_account_kept_before_names_were_told_is_written_under_the_legacy_name(self):
         self.place(OLD, "bob@example.com")
         self.call("list")
         account = self.kept("bob")
         account.pop("auth_name")
         (self.store / "accounts" / f"{account['id']}.json").write_text(json.dumps(account))
-        self.place(NEW, "ana@example.com")
+        self.place(UNI, "ana@example.com", companion=True)
         self.call("list")
         self.call("use", "bob")
-        self.assertEqual(json.loads((self.home / ".gemini" / OLD).read_text())["id_token_email"], "bob@example.com")
-        self.assertFalse((self.home / ".gemini" / NEW).exists())
+        gemini = self.home / ".gemini"
+        self.assertEqual(json.loads((gemini / OLD).read_text())["id_token_email"], "bob@example.com")
+        self.assertFalse((gemini / UNI).exists())
+        self.assertFalse((gemini / (UNI + "-session")).exists(), "agy would read the missing unified file")
 
-    def test_usage_is_read_with_the_name_the_account_came_from(self):
+    def test_the_unified_file_without_its_companion_is_not_the_sign_in(self):
+        self.place(UNI, "ana@example.com")
+        self.place(OLD, "bob@example.com")
+        self.assertEqual(list(self.accounts()), ["bob"])
+
+    def test_a_companion_alone_is_no_sign_in(self):
+        (self.home / ".gemini" / (UNI + "-session")).write_bytes(b"")
+        self.assertEqual(self.accounts(), {})
+
+    def test_usage_is_read_with_the_legacy_name_for_an_account_found_under_jetski(self):
         self.two_accounts()
         self.usage("ana@example.com", family("Gemini Models", 0.9, 0.5))
         listed = self.accounts("--refresh")
         self.assertEqual([limit["used"] for limit in listed["ana"]["limits"]], [10.0, 50.0])
         home = self.store / ".homes" / self.kept("ana")["id"] / ".gemini"
-        self.assertTrue((home / NEW).exists())
-        self.assertFalse((home / OLD).exists())
+        self.assertTrue((home / OLD).exists())
+        self.assertFalse((home / NEW).exists())
         self.assertEqual(self.kept("ana")["auth"]["token"]["access_token"], "ya29.access-ana-2")
 
 

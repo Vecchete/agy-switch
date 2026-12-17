@@ -153,11 +153,20 @@ The Google sign-in of `login`:
   It never chooses a Google Cloud project or a billing option: with none of the account's own offered, the sign-in
   ends and says so. The plan chosen is named when the account is kept.
 - An agy before 1.5.28 has no such command: its first-run menu is driven as before.
-- agy 1.5.32 saves its sign-in as `jetski-standalone-oauth-token`; older agy as `antigravity-oauth-token`, which a
-  newer agy leaves behind and no longer reads. agy-switch reads both, the new name first (in `~/.gemini` and in
-  `~/.gemini/antigravity-cli`), whether the file nests the token under `token` or keeps it flat. An account is
-  written back under the name it came from, and agy's other sign-in files are moved aside as `<name>.agy-switch-away`,
-  never deleted, so that agy reads the one just written.
+- agy 1.5.32's `agy login` saves its sign-in as `antigravity-oauth-token-unified`, with an
+  `antigravity-oauth-token-unified-session` beside it, in `~/.gemini/antigravity-cli`. Older agy wrote
+  `antigravity-oauth-token`, which a newer agy leaves behind and no longer reads. agy-switch reads the unified file
+  only while the companion exists, because the companion decides which file agy reads: with it agy opens the unified
+  file, without it the old one, even with a unified file beside it. Then the old name, then
+  `jetski-standalone-oauth-token` (read too, in `~/.gemini` and in `~/.gemini/antigravity-cli`, though agy 1.5.32 does
+  not open it), whether the file nests the token under `token` or keeps it flat. The Google plan the sign-in names
+  (`tier_display_name`) is the account's title.
+- An account is written back under the name it came from (a jetski one under the old name), the unified file with its
+  companion. agy-switch moves the pair together: agy's other sign-in files, the companion included, are moved aside as
+  `<name>.agy-switch-away`, never deleted, so that agy reads the one just written.
+- The first-run state agy writes after a sign-in, `~/.gemini/antigravity-cli/cache/onboarding.json`, is kept with the
+  account. Putting the account in use writes it where agy has none, or sets true every flag the kept one has true and
+  keeps the other keys, never turning a flag off, so that a headless agy does not show its first-run screens.
 - When agy says it signed in but saves its sign-in under a name agy-switch does not know, the sign-in fails and the
   flow keeps agy's home as `kept-home` in its folder, for a look: its file names and sizes are in the detail.
 

@@ -396,13 +396,16 @@ def _plan_words(flow: Flow) -> str:
     return f" (plan: {plan})" if plan else ""
 
 
-def _keep(flow: Flow, token: dict[str, Any], auth_name: str) -> None:
+def _keep(flow: Flow, token: dict[str, Any], auth_name: str, extra: dict[str, str],
+          onboarding: dict[str, Any] | None) -> None:
     """The sign-in agy wrote, kept as an account: a new one, or the one it renews."""
     from . import ops
 
     identity = describe_login(token)
     if identity is None:
         return flow.end("failed", "agy wrote no sign-in.")
+    if not flow.state.get("plan") and identity.title != "Google account":
+        flow.state["plan"] = identity.title  # the sign-in names its plan, though agy's line was not read in time
     with files.Lock(wait=120):
         store = flow.store
         live.sync(store)
@@ -419,7 +422,10 @@ def _keep(flow: Flow, token: dict[str, Any], auth_name: str) -> None:
         else:
             account = store.find_by_key(identity.key)
         if account is not None:
-            account.update(auth=token, auth_name=auth_name, detail=identity.detail, email=identity.email)
+            account.update(auth=token, auth_name=auth_name, auth_extra=extra, title=identity.title,
+                           detail=identity.detail, email=identity.email)
+            if onboarding:
+                account["onboarding"] = onboarding
             account.pop("signed_out", None)
             store.save(account)
             state = store.state()
@@ -432,7 +438,8 @@ def _keep(flow: Flow, token: dict[str, Any], auth_name: str) -> None:
         name = flow.state.get("name") or store.free_name(identity.email.split("@")[0] if identity.email else "google")
         account = store.add({"name": name, "group": flow.state.get("group") or store.state()["active_group"],
                              "kind": "login", "key": identity.key, "title": identity.title, "detail": identity.detail,
-                             "email": identity.email, "auth": token, "auth_name": auth_name, "added_at": now()})
+                             "email": identity.email, "auth": token, "auth_name": auth_name, "auth_extra": extra,
+                             "added_at": now(), **({"onboarding": onboarding} if onboarding else {})})
         words = f"Signed in as {identity.email or account['name']}, kept as {account['name']}{_plan_words(flow)}."
         if flow.state.get("switch"):
             result = ops.use(store, account["id"], by_hand=True)
@@ -545,8 +552,9 @@ def _keep_home(flow: Flow, console: Console, base: Path) -> None:
     detail = _written(base)
     base.rename(kept)
     kept.chmod(0o700)
-    flow.end("failed", f"agy signed in as {who.group(1) if who else 'an account'} but kept its sign-in where "
-                       "agy-switch does not look; its files are kept for a look.", detail=detail)
+    flow.end("failed", f"agy signed in as {who.group(1) if who else 'an account'}, but agy-switch couldn't find the "
+                       "sign-in it saved, so nothing was added. agy's files are kept so this can be fixed.",
+             detail=detail)
 
 
 def run(store: Store, flow_id: str) -> int:
@@ -627,7 +635,8 @@ def run(store: Store, flow_id: str) -> int:
         found = _found(base)
         if found is not None:
             flow.set(state="working", words="Keeping the sign-in.")
-            _keep(flow, found[1], found[0])
+            _keep(flow, found[1], files.written_name(found[0]), files.read_companions(base, found[0]),
+                  files.read_onboarding(base))
         elif not flow.stopped():
             flow.end("failed", "agy did not save a sign-in.", detail=console.detail())
         elif now() > float(flow.state["expires_at"]):

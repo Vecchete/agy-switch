@@ -9,7 +9,8 @@ FAKE_AGY_DIR holds its record (`calls`) and what the test decides:
     plans                the plan options (one label a line) `agy login` asks for after the good code
     plan-format          how an option is printed, default "{n}. {label}"
     plan-chosen         written by the fake: the number it was given
-    token-name           where `agy login` saves the sign-in, relative to ~/.gemini (default the old name)
+    token-name           where `agy login` saves the sign-in, relative to ~/.gemini (default: agy 1.5.32's unified
+                         file with its companion and the onboarding state; with a name, that file alone)
     token-shape          any content: it saves a flat token ({"refresh_token", "access_token", "email"})
     also-old             it also leaves a stale sign-in of stale@example.com under the old name
     as-line              its success line is "Signed in as <email> (Google AI Pro)."
@@ -25,17 +26,16 @@ from pathlib import Path
 
 STATE = Path(os.environ.get("FAKE_AGY_DIR") or ".")
 HOME = Path(os.environ.get("HOME") or ".")
-NAMES = ("antigravity-cli/jetski-standalone-oauth-token", "jetski-standalone-oauth-token",
-         "antigravity-cli/antigravity-oauth-token")
-TOKEN = HOME / ".gemini" / NAMES[-1]
+UNIFIED = "antigravity-cli/antigravity-oauth-token-unified"
+LEGACY = "antigravity-cli/antigravity-oauth-token"
+TOKEN = HOME / ".gemini" / LEGACY
 
 
 def existing() -> Path | None:
-    """The sign-in file agy reads: the newest name there is."""
-    for name in NAMES:
-        if (HOME / ".gemini" / name).exists():
-            return HOME / ".gemini" / name
-    return None
+    """The sign-in file agy 1.5.32 opens: the unified one when its companion exists, else the legacy one."""
+    if (HOME / ".gemini" / (UNIFIED + "-session")).exists() and (HOME / ".gemini" / UNIFIED).exists():
+        return HOME / ".gemini" / UNIFIED
+    return TOKEN if TOKEN.exists() else None
 
 
 def record(*words: str) -> None:
@@ -134,8 +134,20 @@ def save_sign_in(email: str) -> None:
                  "email": email}
     if (STATE / "also-old").exists():
         write_token(token_for("stale@example.com"), TOKEN)
-    name = (STATE / "token-name").read_text().strip() if (STATE / "token-name").exists() else NAMES[-1]
-    write_token(token, HOME / ".gemini" / name)
+    if (STATE / "token-name").exists():
+        name = (STATE / "token-name").read_text().strip()
+        write_token(token, HOME / ".gemini" / name)
+        if name == UNIFIED:
+            (HOME / ".gemini" / (UNIFIED + "-session")).write_bytes(b"")
+        return
+    # What agy 1.5.32's `agy login` writes: the unified file, its empty companion and the onboarding state.
+    token = {**token_for(email), "unified": True, "tier_display_name": "Google AI Pro"}
+    write_token(token, HOME / ".gemini" / UNIFIED)
+    (HOME / ".gemini" / (UNIFIED + "-session")).write_bytes(b"")
+    onboarding = HOME / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+    onboarding.parent.mkdir(parents=True, exist_ok=True)
+    onboarding.write_text(json.dumps({"consumerOnboardingComplete": True, "enterpriseOnboardingComplete": False,
+                                      "onboardingComplete": True}))
 
 
 def login(argv: list[str]) -> int:

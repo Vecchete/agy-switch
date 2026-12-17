@@ -113,11 +113,14 @@ def read_login(store: Store, account: dict[str, Any], *, active: bool) -> list[d
         return parse_usage(_agy_usage(files.home()))
     base = store.root / ".homes" / account["id"]
     files.ensure_dir(base)
-    name = str(account.get("auth_name") or files.LEGACY_NAME)
-    for other in files.AUTH_NAMES:
-        if other != name:
+    name = files.written_name(str(account.get("auth_name") or files.LEGACY_NAME))
+    kept = account.get("auth_extra") or {}
+    for other in files.every_auth_name():
+        if other != name and other not in files.COMPANIONS.get(name, ()):
             files.auth_file(base, other).unlink(missing_ok=True)
     files.write_in_place(files.auth_file(base, name), json.dumps(account.get("auth") or {}).encode("utf-8"))
+    files.write_companions(base, name, kept)
+    files.write_onboarding(base, account.get("onboarding"))
     data = _agy_usage(base)
     renewed = files.read_json(files.auth_file(base, name))
     identity = describe_login(renewed)

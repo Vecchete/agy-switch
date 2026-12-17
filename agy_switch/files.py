@@ -51,13 +51,82 @@ def agy_dir(base: Path | None = None) -> Path:
     return (base or home()) / ".gemini" / "antigravity-cli"
 
 
-#: Where agy keeps its Google sign-in, relative to ~/.gemini, the name agy prefers first. agy 1.5.32 saves it as
-#: jetski-standalone-oauth-token; older agy as antigravity-oauth-token, which a newer agy leaves behind and no
-#: longer reads.
-AUTH_NAMES = ("antigravity-cli/jetski-standalone-oauth-token", "jetski-standalone-oauth-token",
-              "antigravity-cli/antigravity-oauth-token")
-LEGACY_NAME = AUTH_NAMES[-1]
+#: Where agy keeps its Google sign-in, relative to ~/.gemini, in the order agy reads it. agy 1.5.32 looks first for the
+#: companion of the unified file (`-session`): when it exists agy opens the unified file, and when it does not agy
+#: opens the legacy file, even with a unified one beside it. That agy never opens the jetski names, which are read
+#: last, so that a stray one never wins over the file agy really reads.
+UNIFIED_NAME = "antigravity-cli/antigravity-oauth-token-unified"
+LEGACY_NAME = "antigravity-cli/antigravity-oauth-token"
+JETSKI_NAMES = ("antigravity-cli/jetski-standalone-oauth-token", "jetski-standalone-oauth-token")
+AUTH_NAMES = (UNIFIED_NAME, LEGACY_NAME) + JETSKI_NAMES
+#: The files that belong beside a sign-in file and go where it goes: its one place. The unified file counts as
+#: the sign-in only while all of them exist.
+COMPANIONS = {UNIFIED_NAME: (UNIFIED_NAME + "-session",)}
 AWAY = ".agy-switch-away"
+
+
+def written_name(name: str) -> str:
+    """The name an account found under *name* is written back under: a jetski one becomes the legacy name."""
+    return LEGACY_NAME if name in JETSKI_NAMES else name
+
+
+def every_auth_name() -> list[str]:
+    """Every file of agy's that holds or goes with a sign-in."""
+    return list(AUTH_NAMES) + [extra for name in AUTH_NAMES for extra in COMPANIONS.get(name, ())]
+
+
+def read_companions(base: Path | None, name: str) -> dict[str, str]:
+    """The companions of the sign-in file *name* that exist in a home, as {name: bytes in base64}; empty is ''."""
+    found = {}
+    for extra in COMPANIONS.get(name, ()):
+        try:
+            found[extra] = base64.b64encode(real_path(auth_file(base, extra)).read_bytes()).decode("ascii")
+        except OSError:
+            continue
+    return found
+
+
+#: agy's first-run state after a sign-in: three flags. Without it agy shows its first-run screens again.
+ONBOARDING = "antigravity-cli/cache/onboarding.json"
+
+
+def read_onboarding(base: Path | None = None) -> dict[str, Any] | None:
+    found = read_json(auth_file(base, ONBOARDING))
+    return found if isinstance(found, dict) else None
+
+
+def merged_onboarding(base: Path | None, kept: Any) -> bytes | None:
+    """What a home's onboarding file becomes with the account's: written whole when the home has none; else every
+    flag the kept one has true is set true, the home's other keys stay and no flag is turned off. None: no change."""
+    if not isinstance(kept, dict) or not kept:
+        return None
+    current = read_onboarding(base)
+    if current is None:
+        return (json.dumps(kept, indent=2) + "\n").encode("utf-8")
+    merged = dict(current)
+    for key, value in kept.items():
+        if value is True:
+            merged[key] = True
+        elif key not in merged:
+            merged[key] = value
+    if merged == current:
+        return None
+    return (json.dumps(merged, indent=2) + "\n").encode("utf-8")
+
+
+def write_onboarding(base: Path | None, kept: Any) -> None:
+    data = merged_onboarding(base, kept)
+    if data is not None:
+        write_in_place(auth_file(base, ONBOARDING), data, mode=0o600)
+
+
+def write_companions(base: Path | None, name: str, kept: dict[str, str]) -> list[str]:
+    """Writes the companions an account kept beside its sign-in file; returns the names written."""
+    written = []
+    for extra in COMPANIONS.get(name, ()):
+        write_in_place(auth_file(base, extra), base64.b64decode(kept.get(extra, "")), mode=0o600)
+        written.append(extra)
+    return written
 
 
 def auth_file(base: Path | None = None, name: str | None = None) -> Path:
