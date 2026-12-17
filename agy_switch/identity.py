@@ -62,9 +62,14 @@ def describe_login(token: Any) -> Identity | None:
         return None
     email = email_of(token)
     who = email or f"refresh:{fingerprint(refresh_of(token))}"
-    plan = token.get("tier_display_name")
-    title = plan.strip() if isinstance(plan, str) and plan.strip() else "Google account"
-    return Identity("login", f"google:{who.lower()}", title, email, email)
+    return Identity("login", f"google:{who.lower()}", plan_of(token) or "Google account", email, email)
+
+
+def plan_of(token: Any) -> str:
+    """The Google plan a sign-in names (`tier_display_name`), or '' when it names none: agy rewrites its file without
+    it at times, so a missing plan says nothing about the account's."""
+    plan = token.get("tier_display_name") if isinstance(token, dict) else None
+    return plan.strip() if isinstance(plan, str) else ""
 
 
 def describe_key(key: str, base_url: str | None) -> Identity:

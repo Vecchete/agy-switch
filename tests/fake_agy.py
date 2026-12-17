@@ -13,7 +13,8 @@ FAKE_AGY_DIR holds its record (`calls`) and what the test decides:
                          file with its companion and the onboarding state; with a name, that file alone)
     token-shape          any content: it saves a flat token ({"refresh_token", "access_token", "email"})
     also-old             it also leaves a stale sign-in of stale@example.com under the old name
-    as-line              its success line is "Signed in as <email> (Google AI Pro)."
+    no-email-line        its line after the sign-in names no email ("Done.")
+    as-line            its success line is "Signed in as <email> (Google AI Pro)."
     late-token           seconds between `Signed in (...)` and the token file (default 2)
     bad-code          `exit`: a wrong code ends `agy login`; otherwise it asks for the code again
 """
@@ -175,6 +176,8 @@ def login(argv: list[str]) -> int:
                 if not ask_plan(email):
                     return 1
             said = f"Signed in as {email} (Google AI Pro)." if (STATE / "as-line").exists() else f"Signed in ({email})."
+            if (STATE / "no-email-line").exists():
+                said = "Done."
             if (STATE / "late-token").exists():
                 print(said, flush=True)
                 time.sleep(float((STATE / "late-token").read_text() or 2))
@@ -195,6 +198,14 @@ def main(argv: list[str]) -> int:
         return usage()
     if argv[:1] == ["login"]:
         return login(argv[1:])
+    if argv == ["remote-control", "serve"]:
+        # As the real agy does on start: it rewrites its sign-in file without the plan, the token as it was.
+        path = existing()
+        if path is not None:
+            token = json.loads(path.read_text())
+            token.pop("tier_display_name", None)
+            write_token(token, path)
+        return 0
     if not argv:
         if existing():
             time.sleep(120)

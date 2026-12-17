@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -378,6 +379,56 @@ class SignIn(Rig):
         self.assertFalse((self.store / ".flows" / flow["id"] / "home").exists())
         self.assertNotIn("ya29", json.dumps(failed))
         self.assertEqual(list(self.accounts()), [])
+
+    def test_the_failure_names_no_email_when_agys_line_gives_none(self):
+        (self.fake / "token-name").write_text("somewhere/else-token")
+        (self.fake / "no-email-line").write_text("")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        failed = self.wait_state(flow["id"], "failed")
+        self.assertEqual(failed["words"], "agy signed in, but agy-switch couldn't find the sign-in it saved, so "
+                                          "nothing was added. agy's files are kept so this can be fixed.")
+
+    def agy_rewrites_its_file(self) -> None:
+        """What agy does when `remote-control serve` starts: the same sign-in, without its plan."""
+        subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "fake_agy.py"), "remote-control", "serve"],
+                       env=self.env, check=True, capture_output=True)
+
+    def test_a_plan_read_once_stays_when_agy_rewrites_its_file_without_it(self):
+        (self.fake / "as-line").write_text("")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        self.wait_state(flow["id"], "done")
+        self.assertEqual(self.kept("ana")["title"], "Google AI Pro")
+        self.call("use", "ana")
+        self.assertIn("tier_display_name", self.token())
+        self.agy_rewrites_its_file()
+        self.assertNotIn("tier_display_name", self.token())
+        self.call("list")
+        account = self.kept("ana")
+        self.assertEqual(account["title"], "Google AI Pro")
+        self.assertEqual(account["auth"], self.token(), "the token is saved all the same")
+
+    def test_a_sync_from_a_token_naming_another_plan_changes_the_title(self):
+        (self.fake / "as-line").write_text("")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        self.wait_state(flow["id"], "done")
+        self.call("use", "ana")
+        path = self.home / ".gemini" / UNI
+        token = json.loads(path.read_text())
+        token["tier_display_name"] = "Google AI Ultra"
+        path.write_text(json.dumps(token))
+        self.call("list")
+        self.assertEqual(self.kept("ana")["title"], "Google AI Ultra")
+
+    def test_an_account_adopted_from_a_token_naming_no_plan_starts_as_a_google_account(self):
+        path = self.home / ".gemini" / UNI
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(token_for("ana@example.com")))
+        path.with_name(path.name + "-session").write_bytes(b"")
+        self.call("list")
+        self.assertEqual(self.kept("ana")["title"], "Google account")
 
     def test_an_agy_before_login_still_signs_in_through_its_menu(self):
         (self.fake / "old").write_text("")

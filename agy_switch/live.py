@@ -25,7 +25,7 @@ from typing import Any
 
 from . import files
 from .files import Refused
-from .identity import describe_key, describe_login, find_login
+from .identity import describe_key, describe_login, find_login, plan_of
 from .store import Store, now
 
 BEGIN = "# >>> agy-switch >>>"
@@ -146,6 +146,7 @@ def sync(store: Store) -> list[str]:
     onboarding = files.read_onboarding()
     name = files.written_name(name)
     login = describe_login(token)
+    plan = plan_of(token)
     login_account = None
     block = read_block()
     if login is not None:
@@ -153,12 +154,13 @@ def sync(store: Store) -> list[str]:
         if login_account is not None and (login_account.get("auth") != token
                                           or login_account.get("auth_name", files.LEGACY_NAME) != name
                                           or (login_account.get("auth_extra") or {}) != extra
-                                          or login_account.get("title") != login.title
+                                          or (plan and login_account.get("title") != plan)
                                           or (onboarding and login_account.get("onboarding") != onboarding)):
             login_account["auth"] = token
             login_account["auth_name"] = name
             login_account["auth_extra"] = extra
-            login_account["title"] = login.title
+            if plan:
+                login_account["title"] = plan
             if onboarding:
                 login_account["onboarding"] = onboarding
             login_account.pop("signed_out", None)

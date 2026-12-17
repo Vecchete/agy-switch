@@ -29,7 +29,7 @@ from typing import Any, Callable
 
 from . import daemon, files, live
 from .files import Refused
-from .identity import describe_login, find_login
+from .identity import describe_login, find_login, plan_of
 from .store import Store, now
 
 FINAL = ("done", "failed", "cancelled", "expired")
@@ -422,8 +422,10 @@ def _keep(flow: Flow, token: dict[str, Any], auth_name: str, extra: dict[str, st
         else:
             account = store.find_by_key(identity.key)
         if account is not None:
-            account.update(auth=token, auth_name=auth_name, auth_extra=extra, title=identity.title,
-                           detail=identity.detail, email=identity.email)
+            account.update(auth=token, auth_name=auth_name, auth_extra=extra, detail=identity.detail,
+                           email=identity.email)
+            if plan_of(token):
+                account["title"] = identity.title
             if onboarding:
                 account["onboarding"] = onboarding
             account.pop("signed_out", None)
@@ -480,7 +482,11 @@ def _outcome(flow: Flow, console: Console, base: Path, mark: int) -> str:
         if _OAUTH_ERROR.search(console.text()[mark:]):
             return "oauth"
         # agy ended well after the code: it signed in, wherever it saved the sign-in.
-        return "signed" if console.proc.returncode == 0 else "ended"
+        try:
+            code = console.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            code = None
+        return "signed" if code == 0 else "ended"
     return "timeout"
 
 
@@ -552,7 +558,7 @@ def _keep_home(flow: Flow, console: Console, base: Path) -> None:
     detail = _written(base)
     base.rename(kept)
     kept.chmod(0o700)
-    flow.end("failed", f"agy signed in as {who.group(1) if who else 'an account'}, but agy-switch couldn't find the "
+    flow.end("failed", f"agy signed in{' as ' + who.group(1) if who else ''}, but agy-switch couldn't find the "
                        "sign-in it saved, so nothing was added. agy's files are kept so this can be fixed.",
              detail=detail)
 
