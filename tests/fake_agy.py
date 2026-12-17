@@ -5,6 +5,12 @@ FAKE_AGY_DIR holds its record (`calls`) and what the test decides:
     usage/<email>.json   what `agy usage --json` answers for that account (its `data`)
     email                the Google account a sign-in ends as
     good-code            the code the sign-in takes (default GOOD-CODE)
+    old                  this agy is before `agy login`: its sign-in is the menu of the bare command
+    plans                the plan options (one label a line) `agy login` asks for after the good code
+    plan-format          how an option is printed, default "{n}. {label}"
+    plan-chosen         written by the fake: the number it was given
+    late-token           seconds between `Signed in (...)` and the token file (default 2)
+    bad-code          `exit`: a wrong code ends `agy login`; otherwise it asks for the code again
 """
 
 import json
@@ -83,10 +89,71 @@ def sign_in() -> int:
         print("Error: invalid authorization code, try again", flush=True)
 
 
+def ask_plan(email: str) -> bool:
+    """The plan step after the code: False when the person cancels. Its options are the lines of the `plans` file."""
+    labels = (STATE / "plans").read_text().splitlines()
+    template = (STATE / "plan-format").read_text().strip("\n") if (STATE / "plan-format").exists() else "{n}. {label}"
+    while True:
+        print(f"\nSelect a plan for {email}:", flush=True)
+        for number, label in enumerate(labels, 1):
+            print("  " + template.format(n=number, label=label), flush=True)
+        print("- Terms of Service: https://antigravity.google/terms\n- Privacy Policy: https://policies.google.com/privacy\n"
+              "Note: sign-in failed for none of these, an error here is no refusal.\n"
+              "[Previous] [Done]\n↑/↓ Navigate · enter Toggle", flush=True)
+        line = sys.stdin.readline().strip()
+        if line == "q":
+            print("login cancelled", flush=True)
+            return False
+        if line.isdigit() and 1 <= int(line) <= len(labels):
+            (STATE / "plan-chosen").write_text(line)
+            return True
+        print(f"Invalid selection {line!r}. Enter a number between 1 and {len(labels)}, or q to cancel.", flush=True)
+
+
+def login(argv: list[str]) -> int:
+    """`agy login --no-browser`; `--help` lists it unless the file `old` says this agy has no such flag."""
+    if argv == ["--help"]:
+        flags = "" if (STATE / "old").exists() else "  --no-browser  Print the sign-in URL and paste the authorization code\n"
+        print(f"Usage: agy login [flags]\n\nSign in to your account\n\nFlags:\n  --help  Show help\n{flags}", end="")
+        return 0
+    if argv != ["--no-browser"] or (STATE / "old").exists():
+        print(f"fake agy: login {' '.join(argv)}", file=sys.stderr)
+        return 2
+    prompt = "Paste the authorization code (or full callback URL) and press Enter:"
+    print("Open this URL in a browser to sign in with Google:\n"
+          "  https://accounts.google.com/o/oauth2/auth?client_id=fake&state=abc123\n\n" + prompt, flush=True)
+    good = (STATE / "good-code").read_text().strip() if (STATE / "good-code").exists() else "GOOD-CODE"
+    mode = (STATE / "bad-code").read_text().strip() if (STATE / "bad-code").exists() else "again"
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return 1
+        if line.strip() == good:
+            email = (STATE / "email").read_text().strip()
+            if (STATE / "plans").exists():
+                time.sleep(0.5)
+                if not ask_plan(email):
+                    return 1
+            if (STATE / "late-token").exists():
+                print(f"Signed in ({email}).", flush=True)
+                time.sleep(float((STATE / "late-token").read_text() or 2))
+                write_token(token_for(email))
+                return 0
+            write_token(token_for(email))
+            print(f"Signed in ({email}).", flush=True)
+            return 0
+        if mode == "exit":
+            print('OAuth: token exchange failed: oauth2: "invalid_grant"', flush=True)
+            return 1
+        print(prompt, flush=True)
+
+
 def main(argv: list[str]) -> int:
     record(*argv)
     if argv[:1] == ["usage"]:
         return usage()
+    if argv[:1] == ["login"]:
+        return login(argv[1:])
     if not argv:
         if TOKEN.exists():
             time.sleep(120)

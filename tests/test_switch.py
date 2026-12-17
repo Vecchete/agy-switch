@@ -247,6 +247,85 @@ class SignIn(Rig):
         self.assertNotIn(str(self.home), homes)
         self.wait_for(lambda: not any((self.store / ".flows").glob("*/home")))
 
+    def start_for(self, email: str = "ana@example.com", *args: str) -> dict:
+        (self.fake / "email").write_text(email)
+        flow = self.call("login", "start", *args)["flow"]
+        self.wait_state(flow["id"], "enter-code")
+        return flow
+
+    def test_the_sign_in_runs_agy_login_without_a_browser(self):
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        done = self.wait_state(flow["id"], "done")
+        self.assertNotIn("plan", done["words"])
+        argvs = [call["argv"] for call in self.calls()]
+        self.assertIn(["login", "--no-browser"], argvs)
+        self.assertNotIn([], argvs)
+
+    def test_agy_asks_for_a_plan_and_the_accounts_own_is_chosen(self):
+        (self.fake / "plans").write_text("Other billing options\nConnect a Google Cloud project\n"
+                                         "Google AI Pro\nGoogle AI Ultra\n")
+        (self.fake / "plan-format").write_text("{n}) {label}")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        done = self.wait_state(flow["id"], "done")
+        self.assertEqual((self.fake / "plan-chosen").read_text(), "3")
+        self.assertIn("(plan: Google AI Pro)", done["words"])
+        self.assertEqual(self.kept("ana")["email"], "ana@example.com")
+
+    def test_the_only_plan_offered_is_chosen_whatever_its_label(self):
+        (self.fake / "plans").write_text("Google Cloud project\n")
+        (self.fake / "plan-format").write_text("[{n}] {label}")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        done = self.wait_state(flow["id"], "done")
+        self.assertEqual((self.fake / "plan-chosen").read_text(), "1")
+        self.assertIn("(plan: Google Cloud project)", done["words"])
+
+    def test_with_only_cloud_plans_nothing_is_chosen_and_the_sign_in_fails(self):
+        (self.fake / "plans").write_text("Other billing options\nConnect a Google Cloud project\n")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        failed = self.wait_state(flow["id"], "failed")
+        self.assertIn("agy offers no plan of the account itself here: Other billing options; "
+                      "Connect a Google Cloud project. Choose one in agy itself.", failed["words"])
+        self.assertFalse((self.fake / "plan-chosen").exists())
+        self.assertIsNone(self.token())
+        self.assertEqual(list(self.accounts()), [])
+
+    def test_a_code_that_ends_agy_says_google_did_not_take_it(self):
+        (self.fake / "bad-code").write_text("exit")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="WRONG\n")
+        failed = self.wait_state(flow["id"], "failed")
+        self.assertEqual(failed["words"], "Google did not take that code. Start again for a new page.")
+        self.assertTrue(any("token exchange failed" in line for line in failed["detail"]), failed["detail"])
+
+    def test_a_screen_after_the_code_with_a_refusal_word_is_no_refusal(self):
+        (self.fake / "plans").write_text("Google AI Pro\n")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        self.wait_state(flow["id"], "done")
+
+    def test_a_token_file_written_after_the_signed_in_line_still_ends_done(self):
+        (self.fake / "late-token").write_text("2")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        self.wait_state(flow["id"], "done")
+        self.assertEqual(self.kept("ana")["email"], "ana@example.com")
+
+    def test_an_agy_before_login_still_signs_in_through_its_menu(self):
+        (self.fake / "old").write_text("")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="WRONG\n")
+        self.wait_for(lambda: (lambda s: s if s["state"] == "enter-code" and "did not take" in s["words"]
+                               else None)(self.state(flow["id"])))
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        self.wait_state(flow["id"], "done")
+        argvs = [call["argv"] for call in self.calls()]
+        self.assertIn([], argvs)
+        self.assertNotIn(["login", "--no-browser"], argvs)
+
     def test_with_switch_the_new_account_is_used(self):
         (self.fake / "email").write_text("ana@example.com")
         flow = self.call("login", "start", "--switch")["flow"]

@@ -1,11 +1,12 @@
 """Signing in a new Google account without touching the sign-in agy uses.
 
-agy has no login command: run without a sign-in, it offers a menu, then prints a Google page and waits for the code
-that page shows. agy-switch runs it that way in a home of its own inside the store, under a pseudo-terminal, in a
-worker that outlives the command that started it: `login start` writes the sign-in's state and starts the worker,
-which picks Google OAuth, reads the page, and types each code `login input` passes it until agy writes its token
-file there, kept then as an account. `login state` reads the state, `login cancel` stops it. One sign-in at a time;
-each ends after 15 minutes.
+From agy 1.5.28 the sign-in is `agy login --no-browser`: it prints a Google page and waits for the code that page
+shows, then may ask which plan the account uses. Before that agy has no login command: run without a sign-in, it
+offers a menu, then prints the page and waits for the code. agy-switch runs either one in a home of its own inside
+the store, under a pseudo-terminal, in a worker that outlives the command that started it: `login start` writes the
+sign-in's state and starts the worker, which reads the page, and types each code `login input` passes it, and the
+plan of the account itself when agy asks, until agy writes its token file there, kept then as an account. `login
+state` reads the state, `login cancel` stops it. One sign-in at a time; each ends after 15 minutes.
 """
 
 from __future__ import annotations
@@ -38,6 +39,15 @@ _ID = re.compile(r"^[0-9a-f]{16}$")
 LINK = re.compile(r"https://accounts\.google\.com/o/oauth2/\S*auth\?\S+")
 MENU = "Select login method"
 _REFUSAL = re.compile(r"(?i)\b(invalid|error|failed|denied|expired|not accepted|unauthori[sz]ed)\b")
+#: What `agy login --no-browser` says after the code: it is signed in, it asks for a plan, it asks for the code again.
+_SIGNED = re.compile(r"Signed in \(")
+_PLAN = re.compile(r"Select a plan")
+_PASTE = re.compile(r"Paste the authorization code")
+_OAUTH_ERROR = re.compile(r"(?i)token exchange failed|invalid_grant|OAuth: .*(error|failed)")
+#: A plan agy offers as a line "1) label", "1. label", "1: label" or "[1] label", maybe behind a cursor mark.
+_OPTION = re.compile(r"^\s*[>*\u276f\u2022\u25cf]?\s*(?:\[(\d+)\]|(\d+)[.):])\s+(\S.*?)\s*$")
+#: A plan that is a Google Cloud project or a paid billing choice, never the account's own.
+_NOT_OWN_PLAN = re.compile(r"(?i)cloud|project|billing|api key|pay[- ]as|enterprise|workspace|other billing")
 _ESCAPES = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
     r"|\x1b\[[0-?]*[ -/]*[@-~]"
@@ -59,6 +69,33 @@ def clean(raw: str) -> str:
 def masked(line: str) -> str:
     line = _URL.sub(lambda found: found.group(0).split("?", 1)[0] + ("?…" if "?" in found.group(0) else ""), line)
     return _LONG.sub("…", line)
+
+
+def parse_plans(text: str) -> list[tuple[int, str]]:
+    """The numbered options that follow the last "Select a plan" line, as (number, label)."""
+    lines = text.split("\n")
+    start = None
+    for index, line in enumerate(lines):
+        if _PLAN.search(line):
+            start = index
+    plans: list[tuple[int, str]] = []
+    for line in lines[start + 1:] if start is not None else []:
+        found = _OPTION.match(line)
+        if found:
+            plans.append((int(found.group(1) or found.group(2)), found.group(3)))
+        elif plans and re.search(r"(?i)\bterms of service\b|\bprivacy policy\b|\[previous\]|navigate", line):
+            break
+    return plans
+
+
+def choose_plan(plans: list[tuple[int, str]]) -> tuple[int, str] | None:
+    """The account's own plan: the first option that is no Cloud project or billing choice; the only one, whatever it is."""
+    if len(plans) == 1:
+        return plans[0]
+    for plan in plans:
+        if not _NOT_OWN_PLAN.search(plan[1]):
+            return plan
+    return None
 
 
 def last(pattern: re.Pattern[str], text: str) -> str | None:
@@ -353,6 +390,11 @@ class Flow:
         return None
 
 
+def _plan_words(flow: Flow) -> str:
+    plan = flow.state.get("plan")
+    return f" (plan: {plan})" if plan else ""
+
+
 def _keep(flow: Flow, token: dict[str, Any]) -> None:
     """The sign-in agy wrote, kept as an account: a new one, or the one it renews."""
     from . import ops
@@ -385,16 +427,82 @@ def _keep(flow: Flow, token: dict[str, Any]) -> None:
                 live.put(account)
             words = f"{account['name']} is signed in again." if wanted else \
                 f"That account is kept already, as {account['name']}: its sign-in is renewed."
-            return flow.end("done", words, account=account["id"])
+            return flow.end("done", words[:-1] + _plan_words(flow) + ".", account=account["id"])
         name = flow.state.get("name") or store.free_name(identity.email.split("@")[0] if identity.email else "google")
         account = store.add({"name": name, "group": flow.state.get("group") or store.state()["active_group"],
                              "kind": "login", "key": identity.key, "title": identity.title, "detail": identity.detail,
                              "email": identity.email, "auth": token, "added_at": now()})
-        words = f"Signed in as {identity.email or account['name']}, kept as {account['name']}."
+        words = f"Signed in as {identity.email or account['name']}, kept as {account['name']}{_plan_words(flow)}."
         if flow.state.get("switch"):
             result = ops.use(store, account["id"], by_hand=True)
             words += " " + result["message"]
         flow.end("done", words, account=account["id"])
+
+
+def _has_login(program: str, env: dict[str, str], base: Path) -> bool:
+    """Whether this agy signs in with `agy login --no-browser`, told by its help, run in the flow's home."""
+    try:
+        done = subprocess.run([program, "login", "--help"], capture_output=True, text=True, timeout=30, env=env,
+                              cwd=str(base), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--no-browser" in done.stdout + done.stderr
+
+
+def _outcome(flow: Flow, console: Console, base: Path, mark: int) -> str:
+    """What `agy login` did with the text it was given: signed, plan, again, stopped, oauth, ended or timeout."""
+    def test(text: str) -> str | None:
+        new = text[mark:]
+        if _signed(base) or _SIGNED.search(new):
+            return "signed"
+        if _PLAN.search(new):
+            return "plan"
+        if _PASTE.search(new):
+            return "again"
+        return None
+
+    got = console.wait(test, 90, flow.stopped)
+    if got:
+        return got
+    if _signed(base):
+        return "signed"
+    if flow.stopped():
+        return "stopped"
+    if console.exited():
+        return "oauth" if _OAUTH_ERROR.search(console.text()[mark:]) else "ended"
+    return "timeout"
+
+
+def _after_code(flow: Flow, console: Console, base: Path, mark: int) -> str:
+    """Waits for the sign-in after a code, choosing the account's own plan when agy asks which. A later screen's words
+    are never taken for a refusal: only the end of agy, or its paste prompt again, are."""
+    got = _outcome(flow, console, base, mark)
+    for _ in range(3):
+        if got == "signed":
+            # agy may print its line a moment before its token file is written: wait for the file, or agy's end.
+            if _signed(base) is None:
+                console.wait(lambda _text: _signed(base) is not None, 15, flow.stopped)
+            return got
+        if got != "plan":
+            return got
+        time.sleep(1.0)
+        plans = parse_plans(console.text())
+        pick = choose_plan(plans)
+        if pick is None:
+            console.type("q\r")
+            time.sleep(0.5)
+            labels = "; ".join(label for _number, label in plans) or "none listed"
+            flow.end("failed", f"agy offers no plan of the account itself here: {labels}. Choose one in agy itself.",
+                     detail=console.detail())
+            return "plan-refused"
+        flow.state["plan"] = pick[1]
+        mark = len(console.text())
+        console.type(str(pick[0]))
+        time.sleep(0.3)
+        console.type("\r")
+        flow.set(state="working", words="Choosing the plan of the account.")
+        got = _outcome(flow, console, base, mark)
+    return "timeout" if got == "plan" else got
 
 
 def _signed(base: Path) -> dict[str, Any] | None:
@@ -417,11 +525,17 @@ def run(store: Store, flow_id: str) -> int:
         if not program:
             flow.end("failed", "agy is not installed here.")
             return 0
-        console = Console([program], daemon.child_env(HOME=str(base), **_SSH), str(base))
-        seen = console.wait(lambda text: last(LINK, text) or ("menu" if MENU in text else None), 60, flow.stopped)
-        if seen == "menu":
-            console.type("\r")
-            seen = console.wait(lambda text: last(LINK, text), 30, flow.stopped)
+        env = daemon.child_env(HOME=str(base), **_SSH)
+        modern = _has_login(program, env, base)
+        if modern:
+            console = Console([program, "login", "--no-browser"], env, str(base))
+            seen = console.wait(lambda text: last(LINK, text), 60, flow.stopped)
+        else:
+            console = Console([program], env, str(base))
+            seen = console.wait(lambda text: last(LINK, text) or ("menu" if MENU in text else None), 60, flow.stopped)
+            if seen == "menu":
+                console.type("\r")
+                seen = console.wait(lambda text: last(LINK, text), 30, flow.stopped)
         if not seen:
             if not flow.stopped():
                 flow.end("failed", "agy did not show a Google sign-in page.", detail=console.detail())
@@ -437,6 +551,20 @@ def run(store: Store, flow_id: str) -> int:
             time.sleep(0.3)
             console.type("\r")
             flow.set(state="working", words="Checking the code with Google.")
+            if modern:
+                got = _after_code(flow, console, base, mark)
+                if got == "signed" or got == "stopped":
+                    break
+                if got == "again":
+                    words = "Google did not take that code: copy it again and paste it, or start over."
+                    continue
+                if got == "plan-refused":
+                    return 0
+                reason = {"oauth": "Google did not take that code. Start again for a new page.",
+                          "ended": "agy did not save a sign-in."}.get(
+                              got, "agy did not take the code. Start again for a new page.")
+                flow.end("failed", reason, detail=console.detail())
+                return 0
 
             def outcome(text: str) -> str | None:
                 if _signed(base):

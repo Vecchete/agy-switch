@@ -35,8 +35,8 @@ it was tested with.
 
 ## Why
 
-agy keeps one Google sign-in per home and has no command to sign in or out: changing accounts means deleting its
-token file and going through its first-run menu again. agy-switch keeps every account signed in and swaps only
+agy keeps one Google sign-in per home and has no command to sign out: changing accounts means deleting its
+token file and signing in again. agy-switch keeps every account signed in and swaps only
 the sign-in.
 
 ## Features
@@ -143,8 +143,16 @@ the whole contract.
 
 ## Compatibility
 
-Tested with agy 1.5.26's sign-in on Ubuntu 24.04, the rest with a stand-in agy on Ubuntu 22.04, 24.04 and 26.04,
-and Debian 12 and 13.
+Tested with the real agy 1.5.32's first lines of `agy login --no-browser` on Ubuntu 24.04, the rest with a stand-in
+agy on Ubuntu 22.04, 24.04 and 26.04, and Debian 12 and 13.
+
+The Google sign-in of `login`:
+
+- From agy 1.5.28, which has `agy login --no-browser`, agy-switch runs that command in a home of its own, types the
+  code and, when agy then asks which plan to use, chooses the account's own (Free, Google AI Pro, Google AI Ultra).
+  It never chooses a Google Cloud project or a billing option: with none of the account's own offered, the sign-in
+  ends and says so. The plan chosen is named when the account is kept.
+- An agy before 1.5.28 has no such command: its first-run menu is driven as before.
 
 ## Uninstall
 
