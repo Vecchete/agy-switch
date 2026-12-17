@@ -16,6 +16,7 @@ is kept as a new account of the active group.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import signal
@@ -23,7 +24,7 @@ from typing import Any
 
 from . import files
 from .files import Refused
-from .identity import describe_key, describe_login
+from .identity import describe_key, describe_login, find_login
 from .store import Store, now
 
 BEGIN = "# >>> agy-switch >>>"
@@ -35,18 +36,27 @@ _EXPORT = re.compile(r"^export (GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL)=(.*)$", r
 # The token file ---------------------------------------------------------------------------------------------
 
 
+def read_auth() -> tuple[str, dict[str, Any]] | None:
+    """(file name, content) of the sign-in agy uses now: the newest name that holds a login."""
+    return find_login()
+
+
 def read_token() -> dict[str, Any] | None:
-    state = files.readable(files.token_path())
-    if state is None:
-        return None
-    if state is False:
-        raise Refused("unwritable", f"{files.token_path()} cannot be read: it belongs to another user.")
-    found = files.read_json(files.token_path())
-    return found if isinstance(found, dict) else None
+    found = read_auth()
+    return found[1] if found else None
 
 
-def write_token(token: dict[str, Any]) -> None:
-    _write(files.token_path(), json.dumps(token).encode("utf-8"), mode=0o600)
+def move_aside(keep: str) -> None:
+    """Every sign-in file of agy's but *keep* in the live home goes to `<name>.agy-switch-away`, never deleted: agy
+    reads one name, and the one just written must be it. The account the file belonged to was saved by the sync that
+    runs before any switch, as far as agy's own choice of name goes."""
+    for name in files.AUTH_NAMES:
+        path = files.auth_file(None, name)
+        if name != keep and (path.exists() or path.is_symlink()):
+            try:
+                os.replace(path, path.with_name(path.name + files.AWAY))
+            except OSError as exc:
+                raise Refused("unwritable", f"{path} cannot be moved aside: {exc.strerror or exc}.") from None
 
 
 # The environment block ----------------------------------------------------------------------------------------
@@ -129,14 +139,17 @@ def _settings_with(provider: str | None) -> bytes | None:
 def sync(store: Store) -> list[str]:
     """Saves the token file into its account; keeps what no account keeps. Returns what to tell the person."""
     notes: list[str] = []
-    token = read_token()
+    found = read_auth()
+    name, token = found if found else (files.LEGACY_NAME, None)
     login = describe_login(token)
     login_account = None
     block = read_block()
     if login is not None:
         login_account = store.find_by_key(login.key)
-        if login_account is not None and login_account.get("auth") != token:
+        if login_account is not None and (login_account.get("auth") != token
+                                          or login_account.get("auth_name", files.LEGACY_NAME) != name):
             login_account["auth"] = token
+            login_account["auth_name"] = name
             login_account.pop("signed_out", None)
             store.save(login_account)
         if login_account is None and block is not None:
@@ -144,7 +157,7 @@ def sync(store: Store) -> list[str]:
             wanted = login.email.split("@")[0] if login.email else "google"
             login_account = store.add({"name": store.free_name(wanted), "group": store.state()["active_group"],
                                        "kind": "login", "key": login.key, "title": login.title,
-                                       "detail": login.detail, "email": login.email, "auth": token,
+                                       "detail": login.detail, "email": login.email, "auth": token, "auth_name": name,
                                        "added_at": now()})
             notes.append(f"agy's sign-in was no account kept here: it is kept as {login_account['name']}.")
     state = store.state()
@@ -163,7 +176,7 @@ def sync(store: Store) -> list[str]:
             wanted = login.email.split("@")[0] if login.email else "google"
             account = store.add({"name": store.free_name(wanted), "group": state["active_group"], "kind": "login",
                                  "key": login.key, "title": login.title, "detail": login.detail,
-                                 "email": login.email, "auth": token, "added_at": now()})
+                                 "email": login.email, "auth": token, "auth_name": name, "added_at": now()})
             notes.append(f"agy's sign-in was no account kept here: it is kept as {account['name']}.")
     else:
         return notes
@@ -195,7 +208,8 @@ def put(account: dict[str, Any]) -> None:
     owns_provider = account.get("group") != "proxy"
     writes: list[tuple[Any, bytes, int | None]] = []
     if account.get("kind") == "login":
-        writes.append((files.token_path(), json.dumps(auth).encode("utf-8"), 0o600))
+        name = str(account.get("auth_name") or files.LEGACY_NAME)
+        writes.append((files.auth_file(None, name), json.dumps(auth).encode("utf-8"), 0o600))
         block = None
         provider = None
     else:
@@ -217,6 +231,8 @@ def put(account: dict[str, Any]) -> None:
     try:
         for path, data, mode in writes:
             _write(path, data, mode=mode)
+        if account.get("kind") == "login":
+            move_aside(name)
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 

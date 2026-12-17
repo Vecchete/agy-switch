@@ -8,6 +8,7 @@ import stat
 import subprocess
 import time
 import unittest
+from pathlib import Path
 
 from support import Rig, family, token_for
 
@@ -314,6 +315,59 @@ class SignIn(Rig):
         self.wait_state(flow["id"], "done")
         self.assertEqual(self.kept("ana")["email"], "ana@example.com")
 
+    def test_the_sign_in_is_found_under_each_name_agy_has_used(self):
+        for name in (NEW, NEW_TOP, OLD):
+            with self.subTest(name=name):
+                (self.fake / "token-name").write_text(name)
+                flow = self.start_for()
+                self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+                self.wait_state(flow["id"], "done")
+                self.assertEqual(self.kept("ana")["auth_name"], name)
+
+    def test_a_flat_sign_in_is_kept(self):
+        (self.fake / "token-shape").write_text("flat")
+        (self.fake / "token-name").write_text(NEW)
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        self.wait_state(flow["id"], "done")
+        account = self.kept("ana")
+        self.assertEqual(account["email"], "ana@example.com")
+        self.assertEqual(account["auth"]["refresh_token"], "1//refresh-ana")
+
+    def test_with_both_names_the_new_one_is_what_agy_signed_in(self):
+        (self.fake / "token-name").write_text(NEW)
+        (self.fake / "also-old").write_text("")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        self.wait_state(flow["id"], "done")
+        self.assertEqual(list(self.accounts()), ["ana"])
+
+    def test_agy_that_signs_in_without_a_plan_prompt_names_its_plan(self):
+        (self.fake / "as-line").write_text("")
+        (self.fake / "token-name").write_text(NEW)
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        done = self.wait_state(flow["id"], "done")
+        self.assertIn("(plan: Google AI Pro)", done["words"])
+        self.assertFalse((self.fake / "plan-chosen").exists())
+
+    def test_a_sign_in_saved_where_nobody_looks_keeps_agys_files_for_a_look(self):
+        (self.fake / "token-name").write_text("somewhere/else-token")
+        (self.fake / "as-line").write_text("")
+        flow = self.start_for()
+        self.call("login", "input", flow["id"], stdin="GOOD-CODE\n")
+        failed = self.wait_state(flow["id"], "failed")
+        self.assertEqual(failed["words"], "agy signed in as ana@example.com but kept its sign-in where agy-switch "
+                                          "does not look; its files are kept for a look.")
+        self.assertTrue(any(line.startswith(".gemini/somewhere/else-token (") for line in failed["detail"]),
+                        failed["detail"])
+        kept = self.store / ".flows" / flow["id"] / "kept-home"
+        self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o700)
+        self.assertTrue((kept / ".gemini" / "somewhere" / "else-token").exists())
+        self.assertFalse((self.store / ".flows" / flow["id"] / "home").exists())
+        self.assertNotIn("ya29", json.dumps(failed))
+        self.assertEqual(list(self.accounts()), [])
+
     def test_an_agy_before_login_still_signs_in_through_its_menu(self):
         (self.fake / "old").write_text("")
         flow = self.start_for()
@@ -362,6 +416,80 @@ class SignIn(Rig):
         flow = self.call("login", "start")["flow"]
         expired = self.call("login", "state", flow["id"], env={"AGY_SWITCH_NOW": str(time.time() + 16 * 60)})
         self.assertEqual(expired["flow"]["state"], "expired")
+
+
+NEW = "antigravity-cli/jetski-standalone-oauth-token"
+NEW_TOP = "jetski-standalone-oauth-token"
+OLD = "antigravity-cli/antigravity-oauth-token"
+
+
+class AgyFileNames(Rig):
+    """agy 1.5.32 saves its sign-in as jetski-standalone-oauth-token; an older agy under the old name."""
+
+    def place(self, name: str, email: str) -> Path:
+        path = self.home / ".gemini" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(token_for(email)))
+        path.chmod(0o600)
+        return path
+
+    def two_accounts(self) -> None:
+        """ana kept from the new name, bob from the old one, bob in use."""
+        self.place(NEW, "ana@example.com")
+        self.call("list")
+        (self.home / ".gemini" / NEW).unlink()
+        self.place(OLD, "bob@example.com")
+        self.call("list")
+
+    def test_an_account_kept_from_the_new_name_goes_back_under_it_and_the_other_name_moves_aside(self):
+        self.two_accounts()
+        self.assertEqual(self.kept("ana")["auth_name"], NEW)
+        self.assertEqual(self.kept("bob")["auth_name"], OLD)
+        self.assertTrue(self.call("use", "ana")["changed"])
+        new, old = self.home / ".gemini" / NEW, self.home / ".gemini" / OLD
+        self.assertEqual(json.loads(new.read_text())["id_token_email"], "ana@example.com")
+        self.assertFalse(old.exists(), "agy would read the old name's sign-in only without the new one")
+        self.assertEqual(json.loads(old.with_name(old.name + ".agy-switch-away").read_text())["id_token_email"],
+                         "bob@example.com")
+        self.assertFalse(self.call("use", "ana")["changed"])
+        self.assertTrue(self.call("use", "bob")["changed"])
+        self.assertEqual(json.loads(old.read_text())["id_token_email"], "bob@example.com")
+        self.assertFalse(new.exists())
+        self.assertTrue(new.with_name(new.name + ".agy-switch-away").exists())
+
+    def test_with_both_names_the_new_one_is_the_sign_in_in_use(self):
+        self.place(OLD, "bob@example.com")
+        self.place(NEW, "ana@example.com")
+        listed = self.accounts()
+        self.assertEqual(list(listed), ["ana"])
+        self.assertTrue(listed["ana"]["active"])
+
+    def test_the_name_at_the_top_of_gemini_is_found_and_kept(self):
+        self.place(NEW_TOP, "ana@example.com")
+        self.accounts()
+        self.assertEqual(self.kept("ana")["auth_name"], NEW_TOP)
+
+    def test_an_account_kept_before_names_were_told_is_written_under_the_old_name(self):
+        self.place(OLD, "bob@example.com")
+        self.call("list")
+        account = self.kept("bob")
+        account.pop("auth_name")
+        (self.store / "accounts" / f"{account['id']}.json").write_text(json.dumps(account))
+        self.place(NEW, "ana@example.com")
+        self.call("list")
+        self.call("use", "bob")
+        self.assertEqual(json.loads((self.home / ".gemini" / OLD).read_text())["id_token_email"], "bob@example.com")
+        self.assertFalse((self.home / ".gemini" / NEW).exists())
+
+    def test_usage_is_read_with_the_name_the_account_came_from(self):
+        self.two_accounts()
+        self.usage("ana@example.com", family("Gemini Models", 0.9, 0.5))
+        listed = self.accounts("--refresh")
+        self.assertEqual([limit["used"] for limit in listed["ana"]["limits"]], [10.0, 50.0])
+        home = self.store / ".homes" / self.kept("ana")["id"] / ".gemini"
+        self.assertTrue((home / NEW).exists())
+        self.assertFalse((home / OLD).exists())
+        self.assertEqual(self.kept("ana")["auth"]["token"]["access_token"], "ya29.access-ana-2")
 
 
 class Groups(Rig):

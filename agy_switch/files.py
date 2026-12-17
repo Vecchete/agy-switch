@@ -51,8 +51,22 @@ def agy_dir(base: Path | None = None) -> Path:
     return (base or home()) / ".gemini" / "antigravity-cli"
 
 
+#: Where agy keeps its Google sign-in, relative to ~/.gemini, the name agy prefers first. agy 1.5.32 saves it as
+#: jetski-standalone-oauth-token; older agy as antigravity-oauth-token, which a newer agy leaves behind and no
+#: longer reads.
+AUTH_NAMES = ("antigravity-cli/jetski-standalone-oauth-token", "jetski-standalone-oauth-token",
+              "antigravity-cli/antigravity-oauth-token")
+LEGACY_NAME = AUTH_NAMES[-1]
+AWAY = ".agy-switch-away"
+
+
+def auth_file(base: Path | None = None, name: str | None = None) -> Path:
+    return (base or home()) / ".gemini" / (name or LEGACY_NAME)
+
+
 def token_path(base: Path | None = None) -> Path:
-    return agy_dir(base) / "antigravity-oauth-token"
+    """The legacy name of agy's token file. Reading a sign-in goes through identity.find_login."""
+    return auth_file(base, LEGACY_NAME)
 
 
 def settings_path() -> Path:

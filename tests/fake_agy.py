@@ -9,6 +9,10 @@ FAKE_AGY_DIR holds its record (`calls`) and what the test decides:
     plans                the plan options (one label a line) `agy login` asks for after the good code
     plan-format          how an option is printed, default "{n}. {label}"
     plan-chosen         written by the fake: the number it was given
+    token-name           where `agy login` saves the sign-in, relative to ~/.gemini (default the old name)
+    token-shape          any content: it saves a flat token ({"refresh_token", "access_token", "email"})
+    also-old             it also leaves a stale sign-in of stale@example.com under the old name
+    as-line              its success line is "Signed in as <email> (Google AI Pro)."
     late-token           seconds between `Signed in (...)` and the token file (default 2)
     bad-code          `exit`: a wrong code ends `agy login`; otherwise it asks for the code again
 """
@@ -21,7 +25,17 @@ from pathlib import Path
 
 STATE = Path(os.environ.get("FAKE_AGY_DIR") or ".")
 HOME = Path(os.environ.get("HOME") or ".")
-TOKEN = HOME / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+NAMES = ("antigravity-cli/jetski-standalone-oauth-token", "jetski-standalone-oauth-token",
+         "antigravity-cli/antigravity-oauth-token")
+TOKEN = HOME / ".gemini" / NAMES[-1]
+
+
+def existing() -> Path | None:
+    """The sign-in file agy reads: the newest name there is."""
+    for name in NAMES:
+        if (HOME / ".gemini" / name).exists():
+            return HOME / ".gemini" / name
+    return None
 
 
 def record(*words: str) -> None:
@@ -38,9 +52,10 @@ def token_for(email: str, generation: int = 1) -> dict:
             "auth_method": "oauth", "id_token_email": email, "writer_id": "fake"}
 
 
-def write_token(token: dict) -> None:
-    TOKEN.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(TOKEN, os.O_WRONLY | os.O_CREAT, 0o600)
+def write_token(token: dict, path: Path | None = None) -> None:
+    path = path or TOKEN
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
         os.ftruncate(fd, 0)
         os.write(fd, json.dumps(token).encode())
@@ -49,8 +64,9 @@ def write_token(token: dict) -> None:
 
 
 def usage() -> int:
+    path = existing() or TOKEN
     try:
-        token = json.loads(TOKEN.read_text())
+        token = json.loads(path.read_text())
     except (OSError, ValueError):
         print(json.dumps({"status": "ERROR", "error": "not signed in"}))
         return 1
@@ -63,7 +79,7 @@ def usage() -> int:
     access = token["token"]["access_token"]
     generation = int(access.rsplit("-", 1)[1]) + 1
     token["token"]["access_token"] = access.rsplit("-", 1)[0] + f"-{generation}"
-    write_token(token)
+    write_token(token, path)
     print(json.dumps({"status": "SUCCESS", "command": {"data": json.loads(answer.read_text())}}))
     return 0
 
@@ -110,6 +126,18 @@ def ask_plan(email: str) -> bool:
         print(f"Invalid selection {line!r}. Enter a number between 1 and {len(labels)}, or q to cancel.", flush=True)
 
 
+def save_sign_in(email: str) -> None:
+    """Where and how agy saves a sign-in, as the files `token-name`, `token-shape` and `also-old` decide."""
+    token = token_for(email)
+    if (STATE / "token-shape").exists():
+        token = {"refresh_token": token["token"]["refresh_token"], "access_token": token["token"]["access_token"],
+                 "email": email}
+    if (STATE / "also-old").exists():
+        write_token(token_for("stale@example.com"), TOKEN)
+    name = (STATE / "token-name").read_text().strip() if (STATE / "token-name").exists() else NAMES[-1]
+    write_token(token, HOME / ".gemini" / name)
+
+
 def login(argv: list[str]) -> int:
     """`agy login --no-browser`; `--help` lists it unless the file `old` says this agy has no such flag."""
     if argv == ["--help"]:
@@ -134,13 +162,14 @@ def login(argv: list[str]) -> int:
                 time.sleep(0.5)
                 if not ask_plan(email):
                     return 1
+            said = f"Signed in as {email} (Google AI Pro)." if (STATE / "as-line").exists() else f"Signed in ({email})."
             if (STATE / "late-token").exists():
-                print(f"Signed in ({email}).", flush=True)
+                print(said, flush=True)
                 time.sleep(float((STATE / "late-token").read_text() or 2))
-                write_token(token_for(email))
+                save_sign_in(email)
                 return 0
-            write_token(token_for(email))
-            print(f"Signed in ({email}).", flush=True)
+            save_sign_in(email)
+            print(said, flush=True)
             return 0
         if mode == "exit":
             print('OAuth: token exchange failed: oauth2: "invalid_grant"', flush=True)
@@ -155,7 +184,7 @@ def main(argv: list[str]) -> int:
     if argv[:1] == ["login"]:
         return login(argv[1:])
     if not argv:
-        if TOKEN.exists():
+        if existing():
             time.sleep(120)
             return 0
         return sign_in()

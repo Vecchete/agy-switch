@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from .files import fingerprint, jwt_claims, mask
+from .files import AUTH_NAMES, Refused, auth_file, fingerprint, jwt_claims, mask, read_json, readable
 
 
 @dataclass
@@ -20,12 +21,37 @@ class Identity:
 def email_of(token: Any) -> str:
     if not isinstance(token, dict):
         return ""
-    return str(token.get("id_token_email") or jwt_claims(token.get("id_token")).get("email") or "")
+    return str(token.get("id_token_email") or token.get("email")
+               or jwt_claims(token.get("id_token")).get("email") or "")
+
+
+def refresh_of(token: Any) -> str:
+    """The refresh token of a sign-in, nested under `token` as agy used to write it, or at the top."""
+    if not isinstance(token, dict):
+        return ""
+    inner = token.get("token")
+    found = inner.get("refresh_token") if isinstance(inner, dict) else None
+    return str(found or token.get("refresh_token") or "")
 
 
 def has_login(token: Any) -> bool:
-    inner = token.get("token") if isinstance(token, dict) else None
-    return isinstance(inner, dict) and bool(inner.get("refresh_token"))
+    return bool(refresh_of(token))
+
+
+def find_login(base: Path | None = None) -> tuple[str, dict[str, Any]] | None:
+    """(name, content) of the sign-in agy has in a home: the first of agy's file names, newest first, that exists
+    and holds a login. A file another user owns is Refused, as it cannot be told from a missing one."""
+    for name in AUTH_NAMES:
+        path = auth_file(base, name)
+        state = readable(path)
+        if state is None:
+            continue
+        if state is False:
+            raise Refused("unwritable", f"{path} cannot be read: it belongs to another user.")
+        found = read_json(path)
+        if has_login(found):
+            return name, found
+    return None
 
 
 def describe_login(token: Any) -> Identity | None:
@@ -33,7 +59,7 @@ def describe_login(token: Any) -> Identity | None:
     if not has_login(token):
         return None
     email = email_of(token)
-    who = email or f"refresh:{fingerprint(str(token['token']['refresh_token']))}"
+    who = email or f"refresh:{fingerprint(refresh_of(token))}"
     return Identity("login", f"google:{who.lower()}", "Google account", email, email)
 
 

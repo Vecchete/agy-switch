@@ -153,6 +153,13 @@ The Google sign-in of `login`:
   It never chooses a Google Cloud project or a billing option: with none of the account's own offered, the sign-in
   ends and says so. The plan chosen is named when the account is kept.
 - An agy before 1.5.28 has no such command: its first-run menu is driven as before.
+- agy 1.5.32 saves its sign-in as `jetski-standalone-oauth-token`; older agy as `antigravity-oauth-token`, which a
+  newer agy leaves behind and no longer reads. agy-switch reads both, the new name first (in `~/.gemini` and in
+  `~/.gemini/antigravity-cli`), whether the file nests the token under `token` or keeps it flat. An account is
+  written back under the name it came from, and agy's other sign-in files are moved aside as `<name>.agy-switch-away`,
+  never deleted, so that agy reads the one just written.
+- When agy says it signed in but saves its sign-in under a name agy-switch does not know, the sign-in fails and the
+  flow keeps agy's home as `kept-home` in its folder, for a look: its file names and sizes are in the detail.
 
 ## Uninstall
 

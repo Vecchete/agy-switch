@@ -125,7 +125,9 @@ def is_live(account: dict[str, Any]) -> bool:
     """Whether agy uses *account* now, by its files."""
     block = live.read_block()
     if account.get("kind") == "login":
-        return block is None and live.read_token() == account.get("auth")
+        found = live.read_auth()
+        return block is None and found is not None and found[1] == account.get("auth") \
+            and found[0] == (account.get("auth_name") or files.LEGACY_NAME)
     return block is not None and describe_key(*block).key == account.get("key") \
         and (block[1] or "") == (account.get("base_url") or "")
 
