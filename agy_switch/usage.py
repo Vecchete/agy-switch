@@ -30,6 +30,10 @@ STALE_AFTER = 900
 _GROUPS = {"gemini models": "Gemini", "claude and gpt models": "Claude and GPT"}
 
 
+class SignInNeeded(LookupError):
+    """agy asks to sign in: the sign-in ended, or Google did not answer as agy renewed it, which agy says alike."""
+
+
 def _number(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
@@ -103,8 +107,10 @@ def _agy_usage(base) -> Any:
     except ValueError:
         raise LookupError("agy's answer is not JSON") from None
     if not isinstance(data, dict) or data.get("status") not in (None, "SUCCESS"):
-        said = data.get("error") if isinstance(data, dict) else None
-        raise LookupError(str(said or "agy refused to read it")[:120])
+        # agy 1.6.3 says it on standard error, "Error: Please sign in to view account usage."
+        said = data.get("error") if isinstance(data, dict) else re.sub(r"^\s*Error:\s*", "", done.stderr.strip())
+        words = str(said or "agy refused to read it")[:120]
+        raise SignInNeeded("agy asks to sign in") if "please sign in" in words.lower() else LookupError(words)
     return data
 
 
@@ -194,10 +200,10 @@ def current(store: Store, account: dict[str, Any], *, refresh: bool, active: boo
                 reading.update(windows=read_login(store, account, active=active), budget=None, source="agy")
             else:
                 reading.update(budget=read_budget(account, timeout=timeout), windows=[], source="the gateway")
-            reading.update(at=now(), error=None, next=now() + every)
+            reading.update(at=now(), error=None, next=now() + every, sign_in_at=None)
         except Exception as error:  # noqa: BLE001 - a failed reading keeps the last one
             words, wait = _words(error)
-            reading.update(error=words, next=now() + wait)
+            reading.update(error=words, next=now() + wait, sign_in_at=now() if isinstance(error, SignInNeeded) else None)
         files.ensure_dir(path.parent)
         files.write_json(path, reading)
     at = float(reading.get("at") or 0)
@@ -210,4 +216,5 @@ def current(store: Store, account: dict[str, Any], *, refresh: bool, active: boo
     else:
         state = "error" if reading.get("error") else "waiting"
     return {"state": state, "at": at or None, "windows": reading.get("windows") or [],
-            "budget": reading.get("budget"), "source": reading.get("source") or "", "error": reading.get("error")}
+            "budget": reading.get("budget"), "source": reading.get("source") or "", "error": reading.get("error"),
+            "sign_in_at": reading.get("sign_in_at")}

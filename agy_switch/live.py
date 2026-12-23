@@ -25,7 +25,7 @@ from typing import Any
 
 from . import files
 from .files import Refused
-from .identity import describe_key, describe_login, find_login, plan_of
+from .identity import describe_key, describe_login, find_login, plan_of, refresh_of
 from .store import Store, now
 
 BEGIN = "# >>> agy-switch >>>"
@@ -156,6 +156,7 @@ def sync(store: Store) -> list[str]:
                                           or (login_account.get("auth_extra") or {}) != extra
                                           or (plan and login_account.get("title") != plan)
                                           or (onboarding and login_account.get("onboarding") != onboarding)):
+            another = refresh_of(token) != refresh_of(login_account.get("auth"))
             login_account["auth"] = token
             login_account["auth_name"] = name
             login_account["auth_extra"] = extra
@@ -164,6 +165,10 @@ def sync(store: Store) -> list[str]:
             if onboarding:
                 login_account["onboarding"] = onboarding
             login_account.pop("signed_out", None)
+            if login_account.get("refused_for") == "ended" or (another and login_account.get("refused_for") == "sign-in"):
+                # agy renewed it, or the person signed in again. A sign-in Google refuses can be renewed all the same.
+                login_account.pop("refused_until", None)
+                login_account.pop("refused_for", None)
             store.save(login_account)
         if login_account is None and block is not None:
             # A key is in use, and the sign-in in the token file waits: it is kept too, not used.

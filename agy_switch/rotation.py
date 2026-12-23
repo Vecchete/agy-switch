@@ -25,7 +25,8 @@ def room(account: dict[str, Any], reading: dict[str, Any], *, five_hour: bool) -
         return False, "signed-out", None
     refused = float(account.get("refused_until") or 0)
     if refused > moment:
-        return False, "refused", refused
+        signed_out = account.get("refused_for") in ("sign-in", "ended")
+        return (False, "signed-out", None) if signed_out else (False, "refused", refused)
     blocking: list[float | None] = []
     for window in reading.get("windows") or []:
         label = str(window.get("label") or "")

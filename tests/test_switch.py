@@ -217,6 +217,79 @@ class Usage(Rig):
         self.assertFalse(self.call("watch", env=self.later())["changed"])
         self.assertEqual(self.token()["id_token_email"], "bob@example.com")
 
+    def with_room(self, *emails: str) -> None:
+        for email in emails:
+            self.usage(email, family("Gemini Models", 0.9, 0.9))
+        self.call("auto", "on")
+
+    def test_a_refusal_a_program_met_moves_rotation_at_once(self):
+        """The limits agy lists lag behind what it refuses, and the timer looks every 5 minutes."""
+        self.with_room("ana@example.com", "bob@example.com")
+        until = int(time.time()) + 7200
+        answer = self.call("watch", "--refused", "limit", "--until", str(until))
+        self.assertTrue(answer["changed"], answer)
+        self.assertEqual(answer["message"], "bob has no room left: agy uses ana from its next session.")
+        self.assertEqual(self.token()["id_token_email"], "ana@example.com")
+        bob = self.accounts()["bob"]
+        self.assertEqual((bob["room"], bob["state"], bob["until"]), (False, "refused", until))
+        self.call("use", "bob")
+        self.assertFalse(self.call("watch", env=self.later(7300))["changed"], "it has room again at that moment")
+
+    def test_a_refusal_without_a_moment_holds_for_a_while(self):
+        self.usage("ana@example.com", family("Gemini Models", None, None))
+        self.with_room("bob@example.com")
+        for kind, seconds in (("limit", 900), ("budget", 3600)):
+            with self.subTest(kind=kind):
+                self.assertFalse(self.call("watch", "--refused", kind)["changed"], "no other account has room")
+                self.assertAlmostEqual(self.accounts()["bob"]["until"], time.time() + seconds, delta=30)
+        self.set_token(token_for("bob@example.com", 7))
+        self.assertEqual(self.accounts()["bob"]["state"], "refused", "a sign-in agy renewed lifts no limit")
+
+    def test_a_refusal_is_noted_with_rotation_off_too(self):
+        self.usage("bob@example.com", family("Gemini Models", 0.9, 0.9))
+        self.assertFalse(self.call("watch", "--refused", "limit")["changed"])
+        self.assertEqual(self.accounts()["bob"]["state"], "refused")
+        self.assertEqual(self.token()["id_token_email"], "bob@example.com")
+
+    def test_a_refusal_nobody_knows_is_a_wrong_call(self):
+        for arguments in (("--refused", "weather"), ("--until", "12"), ("--refused", "limit", "--until", "soon")):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.call("watch", *arguments, status=2)["error"]["code"], "usage")
+
+    def test_a_refused_sign_in_waits_for_a_new_one(self):
+        self.with_room("ana@example.com", "bob@example.com")
+        answer = self.call("watch", "--refused", "sign-in")
+        self.assertEqual(answer["message"], "bob is signed out: agy uses ana from its next session.")
+        bob = self.accounts()["bob"]
+        self.assertEqual((bob["state"], bob["words"], bob["until"]), ("signed-out", "Signed out: sign in again", None))
+        # agy still renews and reads an account Google wants verified first.
+        self.set_token(token_for("bob@example.com", 7))
+        self.call("list", "--refresh", env=self.later())
+        bob = self.accounts()["bob"]
+        self.assertEqual((bob["reading"]["error"], bob["state"]), (None, "signed-out"))
+        self.assertGreater(bob["reading"]["at"], time.time() + 30, "read again since")
+        again = token_for("bob@example.com", 8)
+        again["token"]["refresh_token"] = "1//refresh-bob-again"
+        self.set_token(again)
+        self.assertEqual(self.accounts()["bob"]["state"], "ok", "signed in again")
+
+    def test_an_ended_sign_in_is_no_room_while_google_answers_another_account(self):
+        self.with_room("ana@example.com", "bob@example.com")
+        (self.fake / "asks-to-sign-in").write_text("bob@example.com\n")
+        answer = self.call("watch", env=self.later())
+        self.assertEqual(answer["message"], "bob is signed out: agy uses ana from its next session.")
+        self.assertEqual(self.accounts()["bob"]["reading"]["error"], "agy asks to sign in")
+        (self.fake / "asks-to-sign-in").write_text("")
+        self.assertEqual(self.accounts("--refresh")["bob"]["state"], "signed-out", "not read again yet")
+        listed = {account["name"]: account for account in self.call("list", "--refresh", env=self.later(500))["accounts"]}
+        self.assertEqual(listed["bob"]["state"], "ok", "agy read it: it is signed in")
+
+    def test_google_that_does_not_answer_signs_nobody_out(self):
+        self.with_room("ana@example.com", "bob@example.com")
+        (self.fake / "asks-to-sign-in").write_text("ana@example.com\nbob@example.com\n")
+        self.assertFalse(self.call("watch", env=self.later())["changed"])
+        self.assertEqual({account["state"] for account in self.accounts().values()}, {"ok"})
+
     def test_a_failed_reading_says_so_and_keeps_the_last(self):
         listed = self.accounts("--refresh")
         self.assertEqual(listed["ana"]["reading"]["error"], "quota unavailable")

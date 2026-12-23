@@ -41,6 +41,9 @@ Commands:
   group move NAME G               Move an account to group G
   refresh                         Renew the sign-ins that wait for it
   watch                           One look of rotation, as its timer does
+  watch --refused limit|budget|sign-in [--until EPOCH]
+                                  The same, told what the account in use just
+                                  refused a session, for programs that run agy
   protocol --json                 What this switch speaks, for programs
 
 Options:
@@ -53,6 +56,7 @@ Exit status: 0 done, 1 refused, 2 a wrong call, 75 busy (try again).
 """
 
 _OPTIONS = {"--group": True, "--method": True, "--name": True, "--field": True, "--renew": True,
+            "--refused": True, "--until": True,
             "--all-groups": False, "--refresh": False, "--switch": False, "--by-kind": False, "--json": False,
             "--groups": False}
 _VERBS = {"list", "use", "login", "add", "renew", "delete", "rename", "order", "auto", "group", "refresh", "watch",
@@ -209,8 +213,13 @@ def run(words: list[str], options: dict[str, Any], as_json: bool) -> dict[str, A
         _expect(words, 1, "refresh")
         return _locked(ops.refresh)
     if verb == "watch":
-        _expect(words, 1, "watch")
-        return _locked(ops.watch)
+        _expect(words, 1, "watch [--refused limit|budget|sign-in [--until EPOCH]]")
+        refused, until = options.get("--refused"), options.get("--until")
+        if refused is not None and refused not in ops.REFUSED_FOR:
+            raise Usage(f"--refused takes {', '.join(ops.REFUSED_FOR)}, not {refused}.")
+        if until is not None and not (refused and until.isdigit()):
+            raise Usage("--until takes a moment in seconds since the epoch, with --refused.")
+        return _locked(lambda store: ops.watch(store, refused=refused, until=float(until) if until else None))
     if verb == "login":
         return _login(rest, options, as_json)
     if verb in ("help", "version"):

@@ -27,8 +27,14 @@ METHODS = [
      "fields": [{"id": "secret", "label": "Key", "type": "secret"},
                 {"id": "base_url", "label": "Gateway URL", "type": "url"}]},
 ]
-CAPABILITIES = ["groups", "login", "add", "renew", "usage", "auto", "five-hour", "order", "rename", "refresh"]
+CAPABILITIES = ["groups", "login", "add", "renew", "usage", "auto", "five-hour", "order", "rename", "refresh", "refused"]
 READ_AFTER = 7 * 86400
+#: How long an account that refused a session stays out of rotation when nothing says until when, by what it refused.
+REFUSED_FOR = {"limit": 900, "budget": 3600, "sign-in": 3600}
+#: The same for a sign-in that ended by agy's reading of the usage, which another reading lifts.
+ENDED_FOR = 3600
+#: Two Google accounts read this close to each other were read while Google answered.
+SAME_TIME = 60
 _KEY = re.compile(r"^[\x21-\x7e]{8,1024}$")
 GEMINI = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -57,7 +63,31 @@ def readings(store: Store, accounts: list[dict[str, Any]], *, refresh: bool) -> 
     if not refresh or len(accounts) < 2:
         return dict(one(account) for account in accounts)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(accounts))) as pool:
-        return dict(pool.map(one, accounts))
+        found = dict(pool.map(one, accounts))
+    _ended_sign_ins(store, accounts, found)
+    return found
+
+
+def _refuse(store: Store, account: dict[str, Any], kind: str, until: float | None = None) -> None:
+    account["refused_until"] = until if until and until > now() else now() + REFUSED_FOR.get(kind, ENDED_FOR)
+    account["refused_for"] = kind
+    store.save(account)
+
+
+def _ended_sign_ins(store: Store, accounts: list[dict[str, Any]], found: dict[str, dict[str, Any]]) -> None:
+    """The Google accounts whose sign-in ended, out of rotation for an hour, then tried again. agy asks to sign in where
+    Google does not answer too, so it is the sign-in only where another account was read at the same time."""
+    logins = [account for account in accounts if account.get("kind") == "login"]
+    for account in logins:
+        asked = found[account["id"]].get("sign_in_at")
+        if asked and any(abs(float(found[other["id"]].get("at") or 0) - asked) <= SAME_TIME for other in logins):
+            if account.get("refused_for") != "sign-in":
+                _refuse(store, account, "ended")
+        elif not asked and account.get("refused_for") == "ended" and \
+                float(found[account["id"]].get("at") or 0) > float(account["refused_until"]) - ENDED_FOR:
+            account.pop("refused_until", None)
+            account.pop("refused_for", None)
+            store.save(account)
 
 
 _WORDS = {"no-room": "No room left", "signed-out": "Signed out: sign in again", "refused": "Refused a request",
@@ -331,6 +361,7 @@ def renew(store: Store, wanted: str, secret: str) -> dict[str, Any]:
     account.update(auth={"key": key}, key=identity.key,
                    detail=f"{identity.detail} · {host}" if host else identity.detail)
     account.pop("refused_until", None)
+    account.pop("refused_for", None)
     store.save(account)
     (store.root / ".usage" / f"{account['id']}.json").unlink(missing_ok=True)
     if was_live:
@@ -428,17 +459,20 @@ def auto(store: Store, *, group: str | None, setting: str, value: bool | None) -
 # Rotation and keeping the sign-ins alive -------------------------------------------------------------------------
 
 
-def watch(store: Store) -> dict[str, Any]:
-    """One look at the active group: with rotation on and no room left on the account in use, the best one."""
+def watch(store: Store, *, refused: str | None = None, until: float | None = None) -> dict[str, Any]:
+    """One look at the active group: with rotation on and no room left on the account in use, the best one. *refused* is
+    what that account refused a session for, as a program that runs agy says, until *until* when agy named the moment."""
     notes = live.sync(store)
     state = store.state()
     name = state["active_group"]
     group = store.group(state, name)
+    accounts = store.accounts(name)
+    current = next((account for account in accounts if account["id"] == group.get("active")), None)
+    if refused and current is not None:
+        _refuse(store, current, refused, until)
     if not group.get("auto"):
         return {"changed": False, "message": f"Rotation is off in group {name}.", "notes": notes}
-    accounts = store.accounts(name)
     found = readings(store, accounts, refresh=True)
-    current = next((account for account in accounts if account["id"] == group.get("active")), None)
     if current is not None and rotation.room(current, found.get(current["id"], {}),
                                              five_hour=bool(group.get("five_hour")))[0]:
         return {"changed": False, "message": f"{current['name']} has room.", "notes": notes}
@@ -453,7 +487,10 @@ def watch(store: Store) -> dict[str, Any]:
     group["active"] = chosen["id"]
     group["held"] = None
     store.save_state(state)
-    left = f"{current['name']} has no room left: " if current is not None else ""
+    left = ""
+    if current is not None:
+        ended = rotation.room(current, found.get(current["id"], {}), five_hour=False)[1] == "signed-out"
+        left = f"{current['name']} is signed out: " if ended else f"{current['name']} has no room left: "
     _after_switch(notes, chosen)
     return {"changed": True, "message": f"{left}agy uses {chosen['name']} from its next session.", "notes": notes}
 

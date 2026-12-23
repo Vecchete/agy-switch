@@ -3,6 +3,8 @@
 
 FAKE_AGY_DIR holds its record (`calls`) and what the test decides:
     usage/<email>.json   what `agy usage --json` answers for that account (its `data`)
+    asks-to-sign-in      the accounts, one a line, for which `agy usage` asks to sign in, as agy 1.6.3 does when the
+                         sign-in ended and when Google does not answer
     email                the Google account a sign-in ends as
     good-code            the code the sign-in takes (default GOOD-CODE)
     old                  this agy is before `agy login`: its sign-in is the menu of the bare command
@@ -72,6 +74,10 @@ def usage() -> int:
         print(json.dumps({"status": "ERROR", "error": "not signed in"}))
         return 1
     email = token.get("id_token_email")
+    asks = STATE / "asks-to-sign-in"
+    if asks.exists() and email in asks.read_text().splitlines():
+        print("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.", file=sys.stderr)
+        return 1
     answer = STATE / "usage" / f"{email}.json"
     if not answer.exists():
         print(json.dumps({"status": "ERROR", "error": "quota unavailable"}))

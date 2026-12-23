@@ -67,6 +67,7 @@ of this family, each for its own AI tool, so a program can show and switch the a
 | `auto [on \| off] [--group G] --json`, `auto 5-hour [on \| off] [--group G] --json` | no | rotation, the 5-hour limit |
 | `group --json`, `group use G --json`, `group move ID G --json` | no | the groups |
 | `refresh --json` | no | renews the sign-ins that need it |
+| `watch [--refused limit \| budget \| sign-in [--until T]] --json` | no | one look of rotation, told what the account in use just refused a session and until when (capability `refused`) |
 
 `ID` is an account's `id`, stable across renames; its `name` is accepted too while it is unique. `G` defaults to
 the active group.

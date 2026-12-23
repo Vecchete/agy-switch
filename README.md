@@ -97,6 +97,7 @@ agy-switch auto on              # move on by itself when an account has no room 
 | `auto on\|off`, `auto 5-hour on\|off` | rotation, and whether the 5-hour limit counts for it |
 | `group`, `group use G`, `group move NAME G` | see [Groups](#groups) |
 | `list --refresh` | read the limits now, no more often than once a minute |
+| `watch` | one look of rotation, as its timer does; `--refused KIND` for programs, see [Rotation](#rotation) |
 
 ## What a switch changes
 
@@ -119,6 +120,14 @@ rotation moves only within it. `group use G` switches to group G; a group withou
 `agy-switch auto on` turns it on for the active group, and a timer looks every 5 minutes. When a family of models of
 the account in use has no room left in its week, or in its 5 hours unless `auto 5-hour off`, agy moves to the first
 account with room, in your order or by kind. It never leaves an account that has room.
+
+A program that runs agy sees a refusal before the timer does. `agy-switch watch --refused limit` tells it at once,
+with `--until` and the moment in seconds since the epoch when agy named one, `--refused budget` for credits or
+`--refused sign-in`. The account in use then stays out of rotation until that moment, for 15 minutes or an hour
+without one, and with rotation on agy moves right away.
+
+An account whose sign-in ended counts as signed out, for an hour at a time, until it is signed in again. agy asks to
+sign in when Google does not answer too, so agy-switch believes it only while it could read another Google account.
 
 ## Your data
 

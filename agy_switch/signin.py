@@ -428,7 +428,8 @@ def _keep(flow: Flow, token: dict[str, Any], auth_name: str, extra: dict[str, st
                 account["title"] = identity.title
             if onboarding:
                 account["onboarding"] = onboarding
-            account.pop("signed_out", None)
+            for mark in ("signed_out", "refused_until", "refused_for"):
+                account.pop(mark, None)
             store.save(account)
             state = store.state()
             if store.group(state, account["group"]).get("active") == account["id"] \
