@@ -71,11 +71,11 @@ if [ "$remove" = 1 ]; then
         systemctl --user disable --now agy-switch-watch.timer agy-switch-refresh.timer >/dev/null 2>&1 || true
     fi
     manifest | while IFS=$'\t' read -r _source destination _mode; do
-        [ -e "$destination" ] && rm -f -- "$destination"
+        rm -f -- "$destination"
     done
     [ -L "$BIN/agy-switch" ] && rm -f -- "$BIN/agy-switch"
-    rm -f -- "$SHARE/version"
-    rmdir "$SHARE/agy_switch" "$SHARE/bin" "$SHARE" 2>/dev/null || true
+    # Whole: Python keeps what it compiled in there, and an earlier agy-switch had other files.
+    rm -rf -- "$SHARE"
     systemd_user && systemctl --user daemon-reload >/dev/null 2>&1 || true
     printf 'agy-switch is removed. The accounts stay in %s.\n' "${AGY_SWITCH_HOME:-$HOME/.agy-accounts}"
     exit 0

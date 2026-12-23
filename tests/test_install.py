@@ -56,14 +56,25 @@ class Install(unittest.TestCase):
 
     def test_remove_leaves_the_accounts(self):
         self.install()
+        # A command that ran left what Python compiled beside its files.
+        subprocess.run([str(self.home / ".local/bin/agy-switch"), "--version"], capture_output=True, env=self.env)
+        self.assertTrue(list((self.home / ".local/share/agy-switch").rglob("*.pyc")))
         store = self.home / ".agy-accounts" / "accounts"
         store.mkdir(parents=True)
         (store / "kept.json").write_text("{}")
         done = self.install("--remove")
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertFalse((self.home / ".local/bin/agy-switch").exists())
-        self.assertFalse((self.home / ".local/share/agy-switch").exists())
+        self.assertEqual([path for path in self.home.rglob("*agy-switch*")], [])
         self.assertTrue((store / "kept.json").is_file())
+
+    def test_remove_goes_on_where_a_file_is_gone_already(self):
+        self.install()
+        (self.home / ".config/systemd/user/agy-switch-watch.timer").unlink()
+        done = self.install("--remove")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([path for path in self.home.rglob("*agy-switch*")], [])
+        self.assertIn("is removed", done.stdout)
+        self.assertEqual(self.install("--remove").returncode, 0, "a second time finds nothing")
 
     def test_a_wrong_option_is_refused(self):
         self.assertEqual(self.install("--everything").returncode, 2)
