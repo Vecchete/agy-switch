@@ -41,7 +41,8 @@ the sign-in.
 
 ## Features
 
-- One command switches agy, from any folder. New agy sessions take the new account.
+- One command switches agy, from any folder. New agy sessions take the new account, and
+  [those in tmux come along](#the-sessions-that-run).
 - Sign-ins happen beside the one in use, in a home of their own, never over it.
 - The sign-in agy renews goes back to the account it belongs to, told by its Google account.
 - `list` shows what each account has left: the 5-hour and weekly buckets of each family of models, as
@@ -59,6 +60,7 @@ the sign-in.
   keyring holds it instead, agy-switch cannot see it: see [Limitations](#limitations).
 - A systemd user session for the background timers. Without one, everything else works: rotation then acts when
   `agy-switch watch` runs.
+- tmux 3.0 or later, for the agy sessions that come along with a switch.
 
 ## Install
 
@@ -108,7 +110,31 @@ agy-switch auto on              # move on by itself when an account has no room 
   sign-in takes both away again. In the `proxy` group, `modelProvider` is left to whoever set up the gateway.
 
 A key reaches agy through the environment, so new terminals take it at once, and an open one after
-`source ~/.bashrc`. An agy session that runs keeps the account it started with: restart it to move.
+`source ~/.bashrc`.
+
+## The sessions that run
+
+agy reads its sign-in when a session starts and never looks at it again, so a session that runs keeps the account it
+started with. In tmux, a switch to a Google sign-in brings it along: agy-switch ends it with Ctrl+D and starts agy in
+the same pane, on the same conversation and with the same options.
+
+It does so once the session waits for you with nothing typed and nothing running in its background. A switch by hand
+waits an hour for that moment, and rotation looks again every 5 minutes.
+
+A session that a usage limit stopped goes on with a message:
+
+> Resume after the account change: this session's Google account reached its usage limit, and the last turn stopped
+> before its end. Antigravity now runs on another account.
+> Continue where you left off. Check what was already done before you repeat a step.
+
+When no other account had room, nothing switches. With rotation on, the session then goes on in the same way once its
+own account has room again, 3 times in 6 hours at most.
+
+These stay on the account they started with, and a switch says how many there are: a session outside tmux, one of
+another program, and every session while a key is in use. Restart them to move. In Yep Anywhere, dev-ai brings the
+sessions along.
+
+`~/.agy-accounts/.sessions.log` says what was done.
 
 ## Groups
 
@@ -147,13 +173,15 @@ the whole contract.
 
 - Where a desktop keyring holds agy's sign-in instead of its token file, agy-switch does not see it.
 - A key in the environment reaches only the shells started after the switch.
-- A running agy session keeps its account until it restarts.
+- A session outside tmux keeps its account until it restarts. So does one that shows a menu, until it is closed.
+- What agy shows tells when a session waits. An agy that shows it in other words keeps its account too.
 - The credit of a Gemini API key cannot be read.
 
 ## Compatibility
 
-Tested with the real agy 1.5.32's first lines of `agy login --no-browser` on Ubuntu 24.04, the rest with a stand-in
-agy on Ubuntu 22.04, 24.04 and 26.04, and Debian 12 and 13.
+Tested with the real agy 1.5.32's first lines of `agy login --no-browser` on Ubuntu 24.04, and with the sessions of the
+real agy 1.6.3 in tmux against a stand-in for Google. The rest runs with a stand-in agy on Ubuntu 22.04, 24.04 and
+26.04, and Debian 12 and 13.
 
 The Google sign-in of `login`:
 

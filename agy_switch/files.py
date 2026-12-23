@@ -215,15 +215,17 @@ def write_json(path: Path, value: Any, *, mode: int = 0o600) -> None:
 
 
 class Lock:
-    """The store's lock: a file beside it, flocked; waits up to LOCK_WAIT seconds, then Busy."""
+    """The store's lock: a file beside it, flocked; waits up to LOCK_WAIT seconds, then Busy. *name* takes another
+    file of the store's folder, for a lock of its own."""
 
-    def __init__(self, wait: float | None = None) -> None:
+    def __init__(self, wait: float | None = None, name: str = ".lock") -> None:
         self.wait = wait if wait is not None else float(os.environ.get("AGY_SWITCH_LOCK_WAIT") or LOCK_WAIT)
+        self.name = name
         self.fd = -1
 
     def __enter__(self) -> "Lock":
         ensure_dir(store_dir())
-        self.fd = os.open(store_dir() / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.fd = os.open(store_dir() / self.name, os.O_RDWR | os.O_CREAT, 0o600)
         deadline = time.monotonic() + self.wait
         while True:
             try:

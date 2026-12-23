@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from . import PROTOCOL, VERSION, commit, daemon, files, live, rotation, timers, usage
+from . import PROTOCOL, VERSION, commit, daemon, files, live, rotation, sessions, timers, usage
 from .files import Refused
 from .identity import describe_key, describe_login
 from .store import KINDS, Store, now
@@ -162,14 +162,33 @@ def is_live(account: dict[str, Any]) -> bool:
         and (block[1] or "") == (account.get("base_url") or "")
 
 
-def _after_switch(notes: list[str], account: dict[str, Any]) -> None:
+def moved(store: Store, *, wait: bool = False) -> set[int]:
+    """Keeps the moment agy's account changed, and has the agy sessions in tmux follow it (sessions.py): right away for
+    the watch's timer, whose service ends the moment it returns, else in the background. Returns the processes of those
+    that come along."""
+    state = store.state()
+    state["switched_at"] = now()
+    store.save_state(state)
+    coming = set(sessions.coming(store))
+    if coming and wait:
+        sessions.follow(store)
+    elif coming:
+        sessions.follow_in_background()
+    return coming
+
+
+def _after_switch(store: Store, notes: list[str], account: dict[str, Any], *, wait: bool = False) -> None:
     if account.get("kind") != "login":
         notes.append("A key reaches agy through the environment: new terminals take it, open ones after "
                      "`source ~/.bashrc`.")
-    running = daemon.running_sessions()
-    if running:
-        many = len(running) > 1
-        notes.append(f"{len(running)} agy session{'s' if many else ''} running started on the previous account: "
+    coming = moved(store, wait=wait)
+    if coming:
+        notes.append(f"{len(coming)} agy sessions in tmux come along, each once it waits for you." if len(coming) > 1
+                     else "1 agy session in tmux comes along, once it waits for you.")
+    left = [pid for pid in daemon.running_sessions() if pid not in coming and sessions.from_before(store, pid)]
+    if left:
+        many = len(left) > 1
+        notes.append(f"{len(left)} agy session{'s' if many else ''} running started on the previous account: "
                      f"restart {'them' if many else 'it'} to move.")
 
 
@@ -187,14 +206,14 @@ def use(store: Store, wanted: str, *, by_hand: bool) -> dict[str, Any]:
             store.save_state(state)
         return {"changed": False, "message": f"agy uses {account['name']} already.", "notes": notes}
     live.put(account)
-    moved = state["active_group"] != account["group"]
+    another = state["active_group"] != account["group"]
     state["active_group"] = account["group"]
     group["active"] = account["id"]
     group["held"] = account["id"] if by_hand and group.get("auto") else None
     store.save_state(state)
-    if moved:
+    if another:
         notes.append(f"Group {account['group']} is the active group now.")
-    _after_switch(notes, account)
+    _after_switch(store, notes, account)
     return {"changed": True, "message": f"agy uses {account['name']} from its next session.", "notes": notes}
 
 
@@ -219,7 +238,7 @@ def group_use(store: Store, name: str) -> dict[str, Any]:
     group["active"] = chosen["id"]
     group["held"] = None
     store.save_state(state)
-    _after_switch(notes, chosen)
+    _after_switch(store, notes, chosen)
     return {"changed": True, "message": f"Group {name} is active, on {chosen['name']}.", "notes": notes}
 
 
@@ -366,7 +385,7 @@ def renew(store: Store, wanted: str, secret: str) -> dict[str, Any]:
     (store.root / ".usage" / f"{account['id']}.json").unlink(missing_ok=True)
     if was_live:
         live.put(account)
-        _after_switch(notes, account)
+        _after_switch(store, notes, account)
     return {"changed": True, "message": f"{account['name']} has its new key.", "notes": notes}
 
 
@@ -461,7 +480,40 @@ def auto(store: Store, *, group: str | None, setting: str, value: bool | None) -
 
 def watch(store: Store, *, refused: str | None = None, until: float | None = None) -> dict[str, Any]:
     """One look at the active group: with rotation on and no room left on the account in use, the best one. *refused* is
-    what that account refused a session for, as a program that runs agy says, until *until* when agy named the moment."""
+    what that account refused a session for, as a program that runs agy says, until *until* when agy named the moment.
+    Then the agy sessions in tmux: those a switch left to bring along, and those a limit stopped on the account in use,
+    once it has room again."""
+    result = _rotate(store, refused, until)
+    if not result["changed"]:
+        sessions.follow(store)
+        read_at = _room_read_at(store)
+        if read_at:
+            sessions.go_on_again(store, read_at)
+    return result
+
+
+def _room_read_at(store: Store) -> float | None:
+    """When the account in use was read last, with rotation on and room in every limit of it, the 5-hour one too even
+    where rotation does not count it: a request would be refused all the same. None otherwise."""
+    state = store.state()
+    group = store.group(state, state["active_group"])
+    account = next((each for each in store.accounts(state["active_group"]) if each["id"] == group.get("active")), None)
+    if account is None or not group.get("auto"):
+        return None
+    reading = readings(store, [account], refresh=False)[account["id"]]
+    if reading.get("state") != "ok" or not rotation.room(account, reading, five_hour=True)[0]:
+        return None
+    return reading.get("at")
+
+
+def follow_switch(store: Store) -> dict[str, Any]:
+    """`agy-switch watch sessions`, which a switch by hand starts in the background (sessions.keep_following)."""
+    sessions.keep_following(store)
+    return {"changed": False, "message": "The agy sessions in tmux followed the switch.", "notes": []}
+
+
+def _rotate(store: Store, refused: str | None, until: float | None) -> dict[str, Any]:
+    """Rotation's look at the active group, see watch."""
     notes = live.sync(store)
     state = store.state()
     name = state["active_group"]
@@ -491,7 +543,8 @@ def watch(store: Store, *, refused: str | None = None, until: float | None = Non
     if current is not None:
         ended = rotation.room(current, found.get(current["id"], {}), five_hour=False)[1] == "signed-out"
         left = f"{current['name']} is signed out: " if ended else f"{current['name']} has no room left: "
-    _after_switch(notes, chosen)
+    # A program that told of a refusal has a session of its own to bring back, and waits for the answer.
+    _after_switch(store, notes, chosen, wait=refused is None)
     return {"changed": True, "message": f"{left}agy uses {chosen['name']} from its next session.", "notes": notes}
 
 

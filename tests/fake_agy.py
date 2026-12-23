@@ -19,6 +19,8 @@ FAKE_AGY_DIR holds its record (`calls`) and what the test decides:
     as-line            its success line is "Signed in as <email> (Google AI Pro)."
     late-token           seconds between `Signed in (...)` and the token file (default 2)
     bad-code          `exit`: a wrong code ends `agy login`; otherwise it asks for the code again
+
+In a terminal the bare command and its options run a session of agy, which fake_session.py stands in for.
 """
 
 import json
@@ -212,11 +214,15 @@ def main(argv: list[str]) -> int:
             token.pop("tier_display_name", None)
             write_token(token, path)
         return 0
-    if not argv:
-        if existing():
-            time.sleep(120)
-            return 0
+    if not argv and not existing():
         return sign_in()
+    if sys.stdin.isatty() and argv[:1] != ["acp"]:
+        import fake_session
+        token = json.loads(existing().read_text())
+        return fake_session.main(argv, token.get("id_token_email"))
+    if not argv:
+        time.sleep(120)
+        return 0
     print(f"fake agy: {' '.join(argv)}", file=sys.stderr)
     return 2
 

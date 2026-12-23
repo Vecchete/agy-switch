@@ -1,0 +1,172 @@
+"""A stand-in for an agy session in a terminal, for the tests: fake_agy.py runs it for the bare command and its options.
+
+It reads the sign-in once as it starts, as agy 1.6.3 does, and shows what that agy shows: the messages, its prompt
+between two rulers and the line of hints below. It names itself `agy` in /proc, holds the lock of its conversation once
+it has one, and writes a step of the conversation for each message. Ctrl+D ends it, twice, over an empty prompt.
+
+FAKE_AGY_DIR holds its record, `sessions`, one line for each start and each message with the account it went out on, and
+what the test decides:
+    limited      the accounts, one a line, whose messages Google refuses
+    refusal      what agy shows then (default its words for a quota that is used up)
+    slow         a turn goes on while this file is there
+    tasks        this many tasks run in the background
+    one-press    Ctrl+D ends it at once
+    placeholder  what agy itself writes at an empty prompt
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import select
+import shutil
+import sys
+import termios
+import textwrap
+import time
+import tty
+import uuid
+from pathlib import Path
+
+STATE = Path(os.environ.get("FAKE_AGY_DIR") or ".")
+HOME = Path(os.environ.get("HOME") or ".")
+CLI = HOME / ".gemini" / "antigravity-cli"
+REFUSAL = ("⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase "
+           "your limits. Your quota will reset after 2h59m58s.\nError ID: 0738f14c-3")
+
+
+def named_agy(argv: list[str]) -> None:
+    """This process shows as `agy` and *argv* in /proc, as the real one does, without the Python in front of them."""
+    fields = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()
+    start, end = int(fields[45]), int(fields[46])
+    words = "\0".join(["agy", *argv]).encode() + b"\0"
+    ctypes.memmove(start, words.ljust(end - start, b"\0"), end - start)
+
+
+def said(name: str) -> str:
+    try:
+        return (STATE / name).read_text().strip("\n")
+    except OSError:
+        return ""
+
+
+class Session:
+    def __init__(self, argv: list[str], account: str) -> None:
+        self.argv, self.account = argv, account
+        self.conversation = None
+        self.lock = None
+        self.messages: list[str] = []
+        self.draft = ""
+        self.leaving = 0.0
+        self.working = False
+
+    def note(self, **what) -> None:
+        with open(STATE / "sessions", "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"pid": os.getpid(), "argv": self.argv, "cwd": os.getcwd(), "account": self.account,
+                                     "conversation": self.conversation, "at": time.time(), **what}) + "\n")
+
+    def steps(self) -> Path:
+        return CLI / "brain" / str(self.conversation) / ".system_generated" / "logs" / "transcript_full.jsonl"
+
+    def open(self, conversation: str) -> None:
+        self.conversation = conversation
+        (CLI / "presence").mkdir(parents=True, exist_ok=True)
+        self.lock = open(CLI / "presence" / f"{conversation}.lock", "a", encoding="utf-8")
+        self.steps().parent.mkdir(parents=True, exist_ok=True)
+        shown = CLI / "brain" / conversation / "shown.json"
+        self.messages = json.loads(shown.read_text()) if shown.exists() else []
+
+    def step(self, kind: str, text: str) -> None:
+        with open(self.steps(), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": kind, "status": "DONE", "content": text}) + "\n")
+
+    def send(self, text: str) -> None:
+        if self.conversation is None:
+            self.open(str(uuid.uuid4()))
+        self.messages.append(f"> {text}")
+        self.step("USER_INPUT", text)
+        self.note(message=text)
+        self.working = True
+        self.draw()
+        while (STATE / "slow").exists():
+            time.sleep(0.05)
+        self.working = False
+        if self.account in said("limited").splitlines():
+            self.messages.append(said("refusal") or REFUSAL)
+        else:
+            self.messages.append(f"  REPLY on {self.account}")
+            self.step("PLANNER_RESPONSE", "REPLY")
+        (CLI / "brain" / str(self.conversation) / "shown.json").write_text(json.dumps(self.messages))
+
+    def draw(self) -> None:
+        width, height = shutil.get_terminal_size()
+        lines = [f"  Antigravity CLI 1.6.3  {self.account}"]
+        for message in self.messages:
+            if message.startswith("> "):
+                lines.append("─" * min(60, width))
+            for line in message.split("\n"):
+                lines += textwrap.wrap(line, width - 2, subsequent_indent="  " if line.startswith(">") else "") or [""]
+        if self.working:
+            lines.append("⢿ Generating...")
+        ruler, tasks = "─" * width, int(said("tasks") or 0)
+        prompt = f"> {self.draft or said('placeholder')}"
+        hint = "press ctrl+d again to exit" if self.leaving else "esc to cancel" if self.working \
+            else "" if self.draft else "? for shortcuts"
+        status = "Gemini 3.8 Pro (High)" + (f" · {tasks} task(s) · /tasks" if tasks else "")
+        below = [ruler, *textwrap.wrap(prompt, width - 1), ruler,
+                 *([*(f"  ● sleep {number} running" for number in range(tasks)), ruler] if tasks else []),
+                 hint + status.rjust(width - len(hint) - 1) if len(hint + status) < width - 1 else hint]
+        shown = [*lines, *below][-height:]
+        sys.stdout.write("\x1b[2J\x1b[H" + "\r\n".join(shown))
+        sys.stdout.flush()
+
+    def run(self) -> int:
+        terminal = sys.stdin.fileno()
+        saved = termios.tcgetattr(terminal)
+        tty.setraw(terminal)
+        try:
+            while True:
+                self.draw()
+                ready, _, _ = select.select([terminal], [], [], 0.2)
+                if self.leaving and time.monotonic() - self.leaving > 1.5:
+                    self.leaving = 0.0
+                if not ready:
+                    continue
+                keys = os.read(terminal, 4096)
+                if not keys:
+                    return 1
+                for key in keys.decode("utf-8", "replace"):
+                    if key == "\x04" and not self.draft:
+                        if self.leaving or (STATE / "one-press").exists():
+                            return 0
+                        self.leaving = time.monotonic()
+                    elif key == "\x15":
+                        self.draft = ""
+                    elif key == "\r" and self.draft:
+                        text, self.draft = self.draft, ""
+                        self.send(text)
+                    elif key.isprintable():
+                        self.draft += key
+        finally:
+            termios.tcsetattr(terminal, termios.TCSADRAIN, saved)
+            sys.stdout.write(f"\r\nResume with -c (or command below):\r\nagy --conversation={self.conversation}\r\n")
+            sys.stdout.flush()
+
+
+def main(argv: list[str], account: str) -> int:
+    named_agy(argv)
+    session = Session(argv, account)
+    items, first = list(argv), None
+    while items:
+        name, given, value = items.pop(0).lstrip("-").partition("=")
+        if name in ("conversation", "r", "resume", "i", "prompt-interactive"):
+            value = value if given else items.pop(0)
+            if name in ("i", "prompt-interactive"):
+                first = value
+            else:
+                session.open(value)
+    session.note(started=True)
+    if first:
+        session.send(first)
+    return session.run()

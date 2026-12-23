@@ -435,6 +435,8 @@ def _keep(flow: Flow, token: dict[str, Any], auth_name: str, extra: dict[str, st
             if store.group(state, account["group"]).get("active") == account["id"] \
                     and state["active_group"] == account["group"]:
                 live.put(account)
+                # A session that runs keeps the sign-in that ended.
+                ops.moved(store)
             words = f"{account['name']} is signed in again." if wanted else \
                 f"That account is kept already, as {account['name']}: its sign-in is renewed."
             return flow.end("done", words[:-1] + _plan_words(flow) + ".", account=account["id"])

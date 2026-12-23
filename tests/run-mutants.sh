@@ -9,7 +9,6 @@ if [ $# -gt 0 ] && [ "$1" != "--" ]; then
     shift
 fi
 [ "${1:-}" = "--" ] && shift
-image=agy-switch-tests:$system
-docker image inspect "$image" >/dev/null 2>&1 || "$TESTS/run.sh" "$system" -- test_switch.Envelope >/dev/null
+image=$("$TESTS/run.sh" --image "$system") || exit
 exec docker run --rm -v "$ROOT:/src:ro" -e PYTHONDONTWRITEBYTECODE=1 "$image" \
     bash -c 'cp -r /src /home/tester/agy-switch && python3 /home/tester/agy-switch/tests/mutants.py "$@"' run "$@"
