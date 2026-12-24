@@ -1,0 +1,14 @@
+[Unit]
+Description=agy-switch: brings back the agy sessions outside tmux that a limit stopped
+Documentation=https://github.com/Vecchete/agy-switch/blob/main/SECURITY.md
+
+[Socket]
+ListenStream=/run/agy-switch-remote.sock
+# Every user may ask, and each only for a session of their own: the service reads who asks from the socket.
+SocketMode=0666
+Accept=yes
+MaxConnections=16
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

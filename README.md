@@ -42,7 +42,7 @@ the sign-in.
 ## Features
 
 - One command switches agy, from any folder. New agy sessions take the new account, and
-  [those in tmux come along](#the-sessions-that-run).
+  [those that run come along](#the-sessions-that-run).
 - Sign-ins happen beside the one in use, in a home of their own, never over it.
 - The sign-in agy renews goes back to the account it belongs to, told by its Google account.
 - `list` shows what each account has left: the 5-hour and weekly buckets of each family of models, as
@@ -60,7 +60,8 @@ the sign-in.
   keyring holds it instead, agy-switch cannot see it: see [Limitations](#limitations).
 - A systemd user session for the background timers. Without one, everything else works: rotation then acts when
   `agy-switch watch` runs.
-- tmux 3.0 or later, for the agy sessions that come along with a switch.
+- tmux 3.0 or later, or outside tmux the agy-switch-remote service with systemd, only for the agy sessions that come
+  along with a switch.
 
 ## Install
 
@@ -73,6 +74,13 @@ cd agy-switch
 It installs `~/.local/bin/agy-switch` (a link into `~/.local/share/agy-switch/`), the bash completion and two
 systemd user timers, no system package, and needs no root. To update, pull and run it again: it copies only what
 changed, and never touches your accounts. `./install.sh --check` lists what differs and changes nothing.
+
+For the agy sessions outside tmux, `sudo ./install.sh --root` installs the agy-switch-remote service, root's: its
+program in `/usr/local/libexec/agy-switch/`, its socket and its service in `/etc/systemd/system/`.
+[SECURITY.md](SECURITY.md) says what it may do. `./install.sh` says when the service differs from the checkout, and
+only `sudo ./install.sh --root` updates it. `sudo ./install.sh --remove-root` takes it out. `./install.sh --check-root`
+needs no root and changes nothing: it exits 0 when the service is installed as the checkout has it and runs, 1 when
+`--root` is due, and 3 where no systemd runs.
 
 ## Quick start
 
@@ -130,9 +138,15 @@ A session that a usage limit stopped goes on with a message:
 When no other account had room, nothing switches. With rotation on, the session then goes on in the same way once its
 own account has room again for the models it uses, 3 times in 6 hours at most.
 
-These stay on the account they started with, and a switch says how many there are: a session outside tmux, one of
-another program, and every session while a key is in use. Restart them to move. In Yep Anywhere, dev-ai brings the
-sessions along.
+Outside tmux, in another terminal, over SSH or in an editor's terminal, only root can put a key in a terminal (Linux
+6.2 and later). The agy-switch-remote service does it there, once `sudo ./install.sh --root` installed it, for a
+session at a shell that a limit stopped. That session goes on in the same way, in an agy started again at its shell.
+The service can't see the screen, so it waits until you pressed no key there for 30 seconds and no command of the
+session runs. A draft stays as it is, and the session with it: the next try comes after your next key there.
+
+These stay on the account they started with, and a switch says how many there are: a session outside tmux that no
+limit stopped, or any there without the service, one of another program, and every session while a key is in use.
+Restart them to move. In Yep Anywhere, dev-ai brings the sessions along.
 
 `~/.agy-accounts/.sessions.log` says what was done.
 
@@ -177,15 +191,17 @@ the whole contract.
 
 - Where a desktop keyring holds agy's sign-in instead of its token file, agy-switch does not see it.
 - A key in the environment reaches only the shells started after the switch.
-- A session outside tmux keeps its account until it restarts. So does one that shows a menu, until it is closed.
-- What agy shows tells when a session waits. An agy that shows it in other words keeps its account too.
+- A session outside tmux that no limit stopped keeps its account until it restarts, and so does every one there
+  without the agy-switch-remote service. In tmux, one that shows a menu keeps it until the menu is closed.
+- In tmux, what agy shows tells when a session waits, and outside it, agy's log tells what stopped one. An agy that
+  says it in other words keeps its account too.
 - The credit of a Gemini API key cannot be read.
 
 ## Compatibility
 
 Tested with the real agy 1.5.32's first lines of `agy login --no-browser` on Ubuntu 24.04, and with the sessions of the
-real agy 1.6.3 in tmux against a stand-in for Google. The rest runs with a stand-in agy on Ubuntu 22.04, 24.04 and
-26.04, and Debian 12 and 13.
+real agy 1.6.3, in tmux and outside it, against a stand-in for Google. The rest runs with a stand-in agy on Ubuntu
+22.04, 24.04 and 26.04, and Debian 12 and 13.
 
 The Google sign-in of `login`:
 
@@ -217,11 +233,13 @@ The Google sign-in of `login`:
 ./install.sh --remove
 ```
 
-The accounts stay in `~/.agy-accounts`. Remove that folder too to forget them.
+The accounts stay in `~/.agy-accounts`. Remove that folder too to forget them. If you installed the agy-switch-remote
+service, `sudo ./install.sh --remove-root` takes it out.
 
 ## Tests
 
-The suites run in throwaway containers, never on your machine: `tests/run.sh` or `tests/run.sh 24.04`.
+The suites run in throwaway containers, never on your machine: `tests/run.sh` or `tests/run.sh 24.04`. The suite of
+the agy-switch-remote service runs a second time there, as root with the capabilities that service has.
 `tests/run-mutants.sh` breaks one guard at a time and checks that a test catches each.
 
 ## License

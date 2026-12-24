@@ -173,15 +173,15 @@ def is_live(account: dict[str, Any]) -> bool:
 
 
 def moved(store: Store, *, wait: bool = False) -> set[int]:
-    """Keeps the moment agy's account changed, and has the agy sessions in tmux follow it (sessions.py): right away for
-    the watch's timer, whose service ends the moment it returns, else in the background. Returns the processes of those
-    that come along."""
+    """Keeps the moment agy's account changed, and has the agy sessions follow it (sessions.py): right away for the
+    watch's timer, whose service ends the moment it returns, else in the background. Returns the processes of those that
+    come along."""
     state = store.state()
     state["switched_at"] = now()
     store.save_state(state)
     coming = set(sessions.coming(store))
     if coming and wait:
-        sessions.follow(store)
+        coming -= sessions.follow(store)
     elif coming:
         sessions.follow_in_background()
     return coming
@@ -193,8 +193,8 @@ def _after_switch(store: Store, notes: list[str], account: dict[str, Any], *, wa
                      "`source ~/.bashrc`.")
     coming = moved(store, wait=wait)
     if coming:
-        notes.append(f"{len(coming)} agy sessions in tmux come along, each once it waits for you." if len(coming) > 1
-                     else "1 agy session in tmux comes along, once it waits for you.")
+        notes.append(f"{len(coming)} agy sessions come along, each once it waits for you." if len(coming) > 1
+                     else "1 agy session comes along, once it waits for you.")
     left = [pid for pid in daemon.running_sessions() if pid not in coming and sessions.from_before(store, pid)]
     if left:
         many = len(left) > 1
@@ -491,8 +491,8 @@ def auto(store: Store, *, group: str | None, setting: str, value: bool | None) -
 def watch(store: Store, *, refused: str | None = None, until: float | None = None) -> dict[str, Any]:
     """One look at the active group: with rotation on and no room left on the account in use, the best one. *refused* is
     what that account refused a session for, as a program that runs agy says, until *until* when agy named the moment.
-    Then the agy sessions in tmux: those a switch left to bring along, and those a limit stopped on the account in use,
-    once it has room again for the family of models each one uses."""
+    Then the agy sessions: those a switch left to bring along, and those a limit stopped on the account in use, once it
+    has room again for the family of models each one uses."""
     result = _rotate(store, refused, until)
     if not result["changed"]:
         sessions.follow(store)

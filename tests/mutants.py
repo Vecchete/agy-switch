@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Breaks one guard at a time and runs the tests that must catch it. A mutant that stays green is a guard no test
-holds. Run it in a test container (tests/run-mutants.sh), never on the machine itself.
+holds. Run it in a test container (tests/run-mutants.sh), never on the machine itself. --root runs the mutants of the
+service of root instead, whose tests run as root with CAP_SYS_ADMIN and CAP_SYS_PTRACE.
 
-Usage: tests/mutants.py [-j JOBS] [NAME...]
+Usage: tests/mutants.py [-j JOBS] [--root] [NAME...]
 """
 
 from __future__ import annotations
@@ -159,7 +160,7 @@ MUTANTS = [
      "    \"\"\"Asks the vendor or the gateway whether it knows the key: a refusal refuses it, silence lets it in.\"\"\"\n    return\n",
      "test_switch.Keys"),
     ("a-session-in-tmux-stays-where-it-is", "agy_switch/ops.py",
-     "    if coming and wait:\n        sessions.follow(store)\n", "    if coming and wait:\n        pass\n",
+     "        coming -= sessions.follow(store)\n    elif coming:", "        pass\n    elif coming:",
      "test_sessions.ASwitch"),
     ("a-switch-by-hand-brings-none-along", "agy_switch/ops.py",
      "        sessions.follow_in_background()\n", "        pass\n", "test_sessions.ASwitch"),
@@ -281,19 +282,111 @@ MUTANTS = [
      "\\S+\\] agent executor error: (.*)$", "\\S+\\] (.*)$", "test_sessions.WhatALogSays"),
     ("a-session-of-last-year-was-refused-then", "agy_switch/sessions.py",
      " + (date < day[4:])", "", "test_sessions.WhatALogSays"),
+    ("the-service-is-never-asked", "agy_switch/sessions.py",
+     "    return session[\"conversation\"] is not None and remote()", "    return False and remote()", "test_sessions.Outside"),
+    ("an-idle-session-is-ended-too", "agy_switch/sessions.py",
+     " \\\n        and refused_at(session[\"pid\"], session[\"conversation\"]) is not None\n", "\n", "test_sessions.Outside"),
+    ("keys-while-its-person-types", "agy_switch/sessions.py",
+     " or now() - _key_at(session) < IDLE", "", "test_sessions.OutsideAMomentToWait"),
+    ("a-command-in-the-background-is-ended", "agy_switch/sessions.py",
+     " < IDLE or _runs_a_command(pid):", " < IDLE:", "test_sessions.OutsideAMomentToWait"),
+    ("an-mcp-server-is-a-command", "agy_switch/sessions.py",
+     " and fields[2:3] != own and", " and", "test_sessions.Outside"),
+    ("keys-for-one-that-is-stopped", "agy_switch/sessions.py",
+     "        if not _foreground(pid) or now() - _key_at", "        if now() - _key_at", "test_sessions.OutsideAMomentToWait"),
+    ("keys-over-and-over-on-a-draft", "agy_switch/sessions.py",
+     "    return kept.get(\"answer\") if _key_at(session)", "    return None if _key_at(session)",
+     "test_sessions.OutsideAMomentToWait"),
+    ("never-again-after-a-draft", "agy_switch/sessions.py",
+     "    return kept.get(\"answer\") if _key_at(session) <= float(kept.get(\"at\") or 0) else None",
+     "    return kept.get(\"answer\")", "test_sessions.OutsideAMomentToWait"),
+    ("a-refusal-of-the-moment-lasts", "agy_switch/sessions.py",
+     "        if answer in (\"refused again\", \"refused foreground\"):\n            return \"later\"\n", "",
+     "test_sessions.OutsideAMomentToWait"),
+    ("one-the-service-refused-comes-along", "agy_switch/ops.py",
+     "        coming -= sessions.follow(store)\n", "        sessions.follow(store)\n", "test_sessions.OutsideAMomentToWait"),
+    ("the-shell-is-told-agy-it-can-not-find", "agy_switch/sessions.py",
+     "    if shutil.which(\"agy\", path=_environ(pid).get(\"PATH\") or \"/nonexistent\"):", "    if True:", "test_sessions.Outside"),
+    ("again-in-the-words-of-a-switch", "agy_switch/sessions.py",
+     "bring_back_outside(session, \"a\") == \"done\"", "bring_back_outside(session, \"c\") == \"done\"", "test_sessions.Outside"),
+    ("outside-over-and-over", "agy_switch/sessions.py",
+     "len(_again_times(conversation)) >= AGAIN_MOST", "False", "test_sessions.Outside"),
+    ("outside-for-a-sign-in-google-refuses", "agy_switch/sessions.py",
+     "return (refused_at(session[\"pid\"], session[\"conversation\"]) or (0, None))[1] == \"limit\" \\\n            and",
+     "return", "test_sessions.Outside"),
+    ("service-socket-never-started", "install.sh", "    systemctl enable --now agy-switch-remote.socket >/dev/null 2>&1 \\\n",
+     "    true >/dev/null 2>&1 \\\n", "test_install.Root"),
+    ("service-socket-not-restarted", "install.sh", "        systemctl restart agy-switch-remote.socket\n",
+     "        true\n", "test_install.Root"),
+    ("older-service-unsaid", "install.sh",
+     "if root_differs; then\n    printf 'The agy-switch-remote service differs",
+     "if false; then\n    printf 'The agy-switch-remote service differs", "test_install.Root"),
+    ("check-root-misses-an-older-file", "install.sh",
+     "        elif ! cmp -s \"$source\" \"$destination\"; then\n            printf 'differs: %s\\n'",
+     "        elif false; then\n            printf 'differs: %s\\n'", "test_install.Root"),
+    ("check-root-misses-a-stopped-socket", "install.sh",
+     "    if [ \"$state\" = 0 ] && ! { systemctl is-enabled", "    if false && ! { systemctl is-enabled",
+     "test_install.Root"),
     ("words-on-stdout", "agy_switch/cli.py",
      "    if as_json:\n        answer = {\"protocol\": PROTOCOL, \"ok\": True}",
      "    if as_json:\n        print(\"done\")\n        answer = {\"protocol\": PROTOCOL, \"ok\": True}",
      "test_switch.Envelope"),
 ]
 
+# The service of root: each check it makes before a key, and what it types.
+_KEYS, _KEYS_TESTS = "share/root/remote-keys.py", "test_remote_keys.RemoteKeys"
+ROOT_MUTANTS = [(name, _KEYS, old, new, _KEYS_TESTS) for name, old, new in [
+    ("keys-for-another-user", "    if found[\"uids\"] != {uid}:\n        raise Refused(\"user\")",
+     "    if False:\n        raise Refused(\"user\")"),
+    ("keys-for-a-pid-taken-again", "    if found is None or found[\"start\"] != start:\n        raise Refused(\"process\")",
+     "    if found is None:\n        raise Refused(\"process\")"),
+    ("keys-for-another-program", "    if found[\"name\"] != \"agy\":", "    if False:"),
+    ("a-conversation-the-session-does-not-hold", "    if not holds(uid, pid, conversation):", "    if False:"),
+    ("a-lock-of-another-user", " and info.st_uid == uid:\n                    return True", ":\n                    return True"),
+    ("any-program-typed", "    if not printable(program) or not (program == \"agy\" or (program == runs and program.startswith(\"/\"))):",
+     "    if not printable(program):"),
+    ("no-job-control", " or shell[\"pgrp\"] == found[\"pgrp\"]:", ":"),
+    ("keys-on-a-terminal-of-another-user", " \\\n                or info.st_uid != uid:", ":"),
+    ("a-terminal-by-its-number", "        fd = os.open(f\"/proc/{pid}/fd/0\",",
+     "        fd = os.open(f\"/dev/pts/{(major - PTS[0]) * 256 + minor}\","),
+    ("key-in-a-line-mode", "        if not raw(fd):", "        if False:"),
+    ("key-on-a-terminal-of-others", "        if users_on(found[\"tty\"], leader) != {uid}:", "        if False:"),
+    ("key-in-the-background", "        if not reads():\n            raise Refused(\"foreground\")",
+     "        if False:\n            raise Refused(\"foreground\")"),
+    ("a-draft-loses-a-letter", "        press(fd, CTRL_E)\n", ""),
+    ("one-ctrl-d-alone", "        if reads():\n            press(fd, CTRL_D)\n", ""),
+    ("a-second-ctrl-d-for-the-shell", "        if reads():\n            press(fd, CTRL_D)\n", "        press(fd, CTRL_D)\n"),
+    ("a-second-ctrl-d-for-one-that-is-ending", "terminal, session[\"pgrp\"]) and raw(fd)", "terminal, session[\"pgrp\"])"),
+    ("line-for-an-agy-that-did-not-end",
+     "        if not until(lambda: gone(session[\"pid\"], session[\"start\"]), QUIT):\n            return \"later\"",
+     "        if False:\n            return \"later\""),
+    ("line-before-the-shell-waits", "        if not until(back, BACK, SETTLE) or users_on(", "        if users_on("),
+    ("no-ctrl-u", "    return CTRL_U + line", "    return line"),
+    ("in-the-shells-folder", "    if folder != here:\n        line =", "    if False:\n        line ="),
+    ("without-its-options", "[program, *options, f", "[program, f"),
+    ("without-the-message", ", \"-i\", message])", "])"),
+    ("with-the-other-message", "b\"a\": AGAIN}", "b\"a\": CARRY_ON}"),
+    ("no-pause-between-requests",
+     "            if os.path.exists(mark) and time.time() - os.stat(mark).st_mtime < WAIT:", "            if False:"),
+]] + [(name, _KEYS, old, new, "test_remote_keys.Words") for name, old, new in [
+    ("keys-of-a-control-character", "    if not all(map(printable, words)) or shell in", "    if shell in"),
+    ("a-folder-with-a-control-character", " or not printable(folder)", ""),
+    ("a-folder-that-was-deleted", " or folder.endswith(\" (deleted)\")", ""),
+    ("a-folder-in-a-shell-without-subshells", "(shell in OTHERWISE or not printable(folder)", "(not printable(folder)"),
+    ("marks-a-shell-reads-otherwise", " or shell in OTHERWISE and any(set(\"\\\\!\") & set(word) for word in words):", ":"),
+    ("more-than-a-terminal-takes", "    if len(line.encode(\"utf-8\")) > LINE:", "    if False:"),
+]]
+
 
 def run(mutant: tuple[str, str, str, str, str]) -> tuple[str, bool, str]:
     name, target, old, new, tests = mutant
     work = Path(tempfile.mkdtemp(prefix=f"mutant-{name}-"))
     try:
-        for part in ("bin", "agy_switch", "tests"):
+        for part in ("bin", "agy_switch", "share", "tests"):
             shutil.copytree(ROOT / part, work / part)
+        shutil.copy2(ROOT / "install.sh", work / "install.sh")
+        # The tests of the service of root run what is here as another user.
+        work.chmod(0o755)
         path = work / target
         text = path.read_text()
         if text.count(old) != 1:
@@ -311,9 +404,11 @@ def run(mutant: tuple[str, str, str, str, str]) -> tuple[str, bool, str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("-j", type=int, default=4)
+    parser.add_argument("--root", action="store_true")
     parser.add_argument("names", nargs="*")
     options = parser.parse_args()
-    chosen = [mutant for mutant in MUTANTS if not options.names or mutant[0] in options.names]
+    chosen = [mutant for mutant in (ROOT_MUTANTS if options.root else MUTANTS)
+              if not options.names or mutant[0] in options.names]
     survivors = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=options.j) as pool:
         for name, killed, why in pool.map(run, chosen):

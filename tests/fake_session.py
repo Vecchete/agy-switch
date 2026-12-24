@@ -4,10 +4,11 @@ It reads the sign-in once as it starts, as agy 1.6.3 does, and shows what that a
 between two rulers and the line of hints below. It names itself `agy` in /proc, holds the lock of its conversation once
 it has one, and writes a step of the conversation for each message, with the model of each answer. The log it holds open,
 named by the second it started in, names its model too, and the error of a message that Google refuses. Ctrl+D ends it,
-twice, over an empty prompt.
+twice, over an empty prompt. Over a draft it deletes the character after the cursor, which Ctrl+A takes to the start and
+Ctrl+E to the end.
 
-FAKE_AGY_DIR holds its record, `sessions`, one line for each start and each message with the account it went out on, and
-what the test decides:
+FAKE_AGY_DIR holds its record: `sessions`, one line for each start and each message with the account it went out on,
+`keys-PID`, every key it read, and `draft-PID`, what is typed at its prompt. And what the test decides:
     limited      the accounts, one a line, whose messages Google refuses, "ACCOUNT Claude" for those of its Claude alone
     refusal      what agy shows then (default its words for a quota that is used up)
     slow         a turn goes on while this file is there
@@ -15,6 +16,9 @@ what the test decides:
     one-press    Ctrl+D ends it at once
     placeholder  what agy itself writes at an empty prompt
     one-log      every session writes in the log of this name, as those do that start in the same second
+    command      each turn leaves this command running in the background
+    cooked       it leaves its terminal in the mode of a line, as no agy does
+    linger       once it gave its terminal back it writes `ending-PID`, and ends only once `go-PID` is there
 """
 
 from __future__ import annotations
@@ -23,7 +27,9 @@ import ctypes
 import json
 import os
 import select
+import shlex
 import shutil
+import subprocess
 import sys
 import termios
 import textwrap
@@ -43,6 +49,7 @@ REFUSAL = ("⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please 
 
 def named_agy(argv: list[str]) -> None:
     """This process shows as `agy` and *argv* in /proc, as the real one does, without the Python in front of them."""
+    ctypes.CDLL(None).prctl(15, b"agy", 0, 0, 0)
     fields = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()
     start, end = int(fields[45]), int(fields[46])
     words = "\0".join(["agy", *argv]).encode() + b"\0"
@@ -62,7 +69,7 @@ class Session:
         self.conversation = None
         self.lock = None
         self.messages: list[str] = []
-        self.draft = ""
+        self.draft, self.cursor = "", 0
         self.leaving = 0.0
         self.working = False
         self.model = next((MODELS[word] for word in argv if word in MODELS), MODEL)
@@ -106,6 +113,9 @@ class Session:
         self.draw()
         while (STATE / "slow").exists():
             time.sleep(0.05)
+        if said("command"):
+            # In a process group of its own, as agy runs each.
+            subprocess.Popen(shlex.split(said("command")), preexec_fn=os.setpgrp, stdin=subprocess.DEVNULL)
         self.working = False
         if {self.account, f"{self.account} {self.model.split()[0]}"} & set(said("limited").splitlines()):
             self.messages.append(said("refusal") or REFUSAL)
@@ -141,7 +151,8 @@ class Session:
     def run(self) -> int:
         terminal = sys.stdin.fileno()
         saved = termios.tcgetattr(terminal)
-        tty.setraw(terminal)
+        if not (STATE / "cooked").exists():
+            tty.setraw(terminal)
         try:
             while True:
                 self.draw()
@@ -153,20 +164,32 @@ class Session:
                 keys = os.read(terminal, 4096)
                 if not keys:
                     return 1
+                with open(STATE / f"keys-{os.getpid()}", "ab") as handle:
+                    handle.write(keys)
                 for key in keys.decode("utf-8", "replace"):
                     if key == "\x04" and not self.draft:
                         if self.leaving or (STATE / "one-press").exists():
                             return 0
                         self.leaving = time.monotonic()
+                    elif key == "\x04":
+                        self.draft = self.draft[:self.cursor] + self.draft[self.cursor + 1:]
+                    elif key in "\x01\x05":
+                        self.cursor = 0 if key == "\x01" else len(self.draft)
                     elif key == "\x15":
-                        self.draft = ""
+                        self.draft, self.cursor = "", 0
                     elif key == "\r" and self.draft:
-                        text, self.draft = self.draft, ""
+                        text, self.draft, self.cursor = self.draft, "", 0
                         self.send(text)
                     elif key.isprintable():
-                        self.draft += key
+                        self.draft = self.draft[:self.cursor] + key + self.draft[self.cursor:]
+                        self.cursor += 1
+                (STATE / f"draft-{os.getpid()}").write_text(self.draft)
         finally:
             termios.tcsetattr(terminal, termios.TCSADRAIN, saved)
+            if (STATE / "linger").exists():
+                (STATE / f"ending-{os.getpid()}").touch()
+                while not (STATE / f"go-{os.getpid()}").exists():
+                    time.sleep(0.02)
             sys.stdout.write(f"\r\nResume with -c (or command below):\r\nagy --conversation={self.conversation}\r\n")
             sys.stdout.flush()
 
@@ -184,6 +207,8 @@ def main(argv: list[str], account: str) -> int:
             else:
                 session.open(value)
     session.note(started=True)
+    # What stands for an MCP server: a child in agy's own process group, which ends with it.
+    subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
     if first:
         session.send(first)
     return session.run()

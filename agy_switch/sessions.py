@@ -1,4 +1,4 @@
-"""The agy sessions in tmux follow a switch.
+"""The agy sessions in a terminal follow a switch.
 
 agy reads its sign-in as a session starts, renews it for itself and never looks at the file again (1.6.3, against a
 stand-in for Google). So a session that runs keeps the account it started on, whatever the switch wrote since. In tmux
@@ -11,23 +11,29 @@ What a session does is read off its screen. agy draws its prompt between two rul
 `? for shortcuts` while it waits with nothing typed, and counts the tasks in its background. The last message of a turn
 that failed stands above, after ⚠. Which conversation it has is the one whose lock it holds in agy's presence folder.
 
-A session outside tmux, one with another home and one of agy's shared server stay as they are. So does every one while a
-key is in use: a key is in the environment of a shell, and the shell in the pane has none, or the one of before.
-
 Each agy program holds open a log of its own, which names the error a turn failed on and the model it uses: what tells
 of a session that no screen shows, Yep Anywhere's `agy acp` for one, and of the family of models each one uses.
 
-.sessions.json in the store, under its own lock, keeps which sessions went on without a switch, and .sessions.log what
-was done.
+Outside tmux only root can put a key in another terminal, so the agy-switch-remote service does it, when it is installed
+(share/root/remote-keys.py). It sees no screen either, so it gets the sessions that a limit stopped alone, by their log.
+One that a limit didn't stop, one with another home and one of agy's shared server stay as they are. So does every one
+while a key is in use: a key is in the environment of a shell, and the shell of the session has none, or the one of
+before.
+
+.sessions.json in the store, under its own lock, keeps which sessions went on without a switch and what the service
+answered, and .sessions.log what was done.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import time
@@ -90,6 +96,8 @@ _STATE, _LOCK, _FOLLOW, _LOG = ".sessions.json", ".sessions.lock", ".sessions.fo
 QUIET, KEEP, STEP = 1.0, 3600.0, 10.0
 #: agy tries a refused request again for a while before it shows the limit, and its conversation tells of neither.
 REFUSAL = 60.0
+#: The socket of the agy-switch-remote service, and how long nobody pressed a key in a terminal before it gets one.
+REMOTE, IDLE = "/run/agy-switch-remote.sock", 30.0
 #: How long after its last step a session counts as at work, and how much of the end of a file is read.
 LATELY, TAIL = 3600.0, 1 << 24
 
@@ -317,24 +325,33 @@ def log(line: str) -> None:
         pass
 
 
+def _kept(name: str) -> dict[str, Any]:
+    """What .sessions.json keeps under *name*: "again", when each conversation went on without a switch, or "pressed", what
+    the service answered for each session, by its pid and its start, and when."""
+    found = files.read_json(files.store_dir() / _STATE)
+    kept = found.get(name) if isinstance(found, dict) else None
+    return kept if isinstance(kept, dict) else {}
+
+
+def _keep(name: str, key: str, value: Any) -> None:
+    """Keeps *value* under *key* of *name*, and drops what no longer counts."""
+    try:
+        with files.Lock(wait=10.0, name=_LOCK):
+            state = {"again": {each: times for each in _kept("again") for times in [_again_times(each)] if times},
+                     "pressed": {each: answer for each, answer in _kept("pressed").items() if _alive(int(each.split("-")[0]))}}
+            state[name][key] = value
+            files.write_json(files.store_dir() / _STATE, state)
+    except files.Busy:
+        log(f"busy: {name} of {key} was not kept")
+
+
 def _again_times(conversation: str) -> list[float]:
     """When the conversation went on without a switch, within AGAIN_IN seconds."""
-    found = files.read_json(files.store_dir() / _STATE)
-    times = found.get("again", {}).get(conversation) if isinstance(found, dict) else None
-    return [float(each) for each in times or [] if now() - float(each) < AGAIN_IN]
+    return [float(each) for each in _kept("again").get(conversation) or [] if now() - float(each) < AGAIN_IN]
 
 
 def _went_on_again(conversation: str) -> None:
-    try:
-        with files.Lock(wait=10.0, name=_LOCK):
-            found = files.read_json(files.store_dir() / _STATE)
-            again = found.get("again") if isinstance(found, dict) and isinstance(found.get("again"), dict) else {}
-            kept = {key: [float(each) for each in times if now() - float(each) < AGAIN_IN]
-                    for key, times in again.items()}
-            kept[conversation] = [*kept.get(conversation, []), now()]
-            files.write_json(files.store_dir() / _STATE, {"again": {key: times for key, times in kept.items() if times}})
-    except files.Busy:
-        log(f"busy: that {conversation} went on was not kept")
+    _keep("again", conversation, [*_again_times(conversation), now()])
 
 
 # The panes ---------------------------------------------------------------------------------------------------------
@@ -551,6 +568,95 @@ def bring_back(session: dict[str, Any]) -> str:
     return "done" if done else "left"
 
 
+# Outside tmux ------------------------------------------------------------------------------------------------------
+
+
+def _remote_socket() -> str:
+    return os.environ.get("AGY_SWITCH_REMOTE_SOCKET") or REMOTE
+
+
+def remote() -> bool:
+    """True when the agy-switch-remote service listens: root's, installed with `sudo ./install.sh --root`."""
+    try:
+        return stat.S_ISSOCK(os.stat(_remote_socket()).st_mode)
+    except OSError:
+        return False
+
+
+def _ask_remote(request: str) -> str:
+    """The answer of the agy-switch-remote service to *request*, once it is done, 25 seconds at most. "refused service"
+    when it can't be asked."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(60)
+            connection.connect(_remote_socket())
+            connection.sendall(request.encode() + b"\n")
+            answer = connection.makefile("rb").readline(200)
+    except OSError:
+        return "refused service"
+    return answer.decode("ascii", "replace").strip() or "refused service"
+
+
+def _key_at(session: dict[str, Any]) -> float:
+    """When a key was read last from the terminal of *session*. agy has its terminal report nothing by itself, such as a
+    window that gets the focus, so it was one its person pressed."""
+    try:
+        return os.stat(f"/proc/{session['pid']}/fd/0").st_atime
+    except OSError:
+        return 0.0
+
+
+def _runs_a_command(pid: int) -> bool:
+    """True while a command of agy *pid* runs: each has a process group of its own, which its MCP servers have not."""
+    own = _stat(pid)[2:3]
+    others = (_stat(int(entry)) for entry in os.listdir("/proc") if entry.isdigit())
+    return any(fields[1:2] == [str(pid)] and fields[2:3] != own and fields[0] != "Z" for fields in others)
+
+
+def _program_of(pid: int) -> str | None:
+    """What the shell of agy *pid* finds agy by: `agy` when the PATH it gave *pid* finds one, else the program *pid* runs.
+    None when that was replaced since, as an update does."""
+    if shutil.which("agy", path=_environ(pid).get("PATH") or "/nonexistent"):
+        return "agy"
+    try:
+        runs = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+    return None if runs.endswith(" (deleted)") else runs
+
+
+def _session_key(session: dict[str, Any]) -> str:
+    return "-".join([str(session["pid"]), *_stat(session["pid"])[19:20]])
+
+
+def _answered(session: dict[str, Any]) -> str | None:
+    """What the service answered for *session*, while its person pressed no key since: nothing changed then."""
+    kept = _kept("pressed").get(_session_key(session)) or {}
+    return kept.get("answer") if _key_at(session) <= float(kept.get("at") or 0) else None
+
+
+def bring_back_outside(session: dict[str, Any], words: str) -> str:
+    """Has the agy-switch-remote service end *session*, which a limit stopped, and resume it at its shell on the account in
+    use now, with CARRY_ON for the *words* "c", AGAIN for "a": "done", "later" while its person types or something of
+    it runs, and once it did not end, which is on a draft, or "left" when the service refuses it."""
+    pid, conversation, answer = session["pid"], session["conversation"], _answered(session)
+    if answer is None:
+        if not _foreground(pid) or now() - _key_at(session) < IDLE or _runs_a_command(pid):
+            return "later"
+        program, key = _program_of(pid), _session_key(session)
+        if program is None:
+            return "left"
+        answer = _ask_remote(f"resume {key.replace('-', ' ')} {conversation} {words} "
+                             f"{base64.b64encode(program.encode()).decode()}")
+        log(f"restart {conversation} in {session['tty']}: {answer}")
+        # What may be otherwise a moment later is asked again.
+        if answer in ("refused again", "refused foreground"):
+            return "later"
+        if answer not in ("resumed", "refused service"):
+            _keep("pressed", key, {"answer": answer, "at": now()})
+    return {"resumed": "done", "later": "later"}.get(answer, "left")
+
+
 # After a switch ----------------------------------------------------------------------------------------------------
 
 
@@ -568,7 +674,12 @@ def _on_a_sign_in(store: Store) -> bool:
 
 
 def reachable(session: dict[str, Any]) -> bool:
-    return session["tmux"] is not None and tmux() is not None
+    """True for a session that can be brought back: in tmux, and outside it once its account stopped it, where the
+    agy-switch-remote service runs and did not refuse it."""
+    if session["tmux"]:
+        return tmux() is not None
+    return session["conversation"] is not None and remote() and _answered(session) in (None, "later") \
+        and refused_at(session["pid"], session["conversation"]) is not None
 
 
 def from_before(store: Store, pid: int) -> bool:
@@ -591,14 +702,18 @@ def coming(store: Store) -> list[int]:
     return [session["pid"] for session in _before(store)]
 
 
-def follow(store: Store) -> int:
-    """One look after a switch: each session of before comes back on the account in use. Returns how many wait for a
-    better moment."""
+def _come_back(session: dict[str, Any]) -> str:
+    return bring_back(session) if session["tmux"] else bring_back_outside(session, "c")
+
+
+def follow(store: Store) -> set[int]:
+    """One look after a switch: each session of before comes back on the account in use. Returns the pids of those that
+    can't."""
     try:
         with files.Lock(wait=2.0, name=_FOLLOW):
-            return sum(bring_back(session) == "later" for session in _before(store))
+            return {session["pid"] for session in _before(store) if _come_back(session) == "left"}
     except files.Busy:
-        return 0
+        return set()
 
 
 def keep_following(store: Store) -> None:
@@ -608,7 +723,7 @@ def keep_following(store: Store) -> None:
         with files.Lock(wait=30.0, name=_FOLLOW):
             end = time.monotonic() + KEEP
             while files.store_dir().is_dir():
-                later = sum(bring_back(session) == "later" for session in _before(store))
+                later = sum(_come_back(session) == "later" for session in _before(store))
                 if not later or time.monotonic() >= end:
                     return
                 time.sleep(STEP)
@@ -635,6 +750,16 @@ def follow_in_background() -> bool:
     return True
 
 
+def _go_on(session: dict[str, Any]) -> bool:
+    """Has *session* go on with AGAIN where a limit stopped it: at its prompt in tmux, and outside it, where no screen says
+    what is typed there, in an agy started again at its shell."""
+    if not session["tmux"]:
+        return (refused_at(session["pid"], session["conversation"]) or (0, None))[1] == "limit" \
+            and bring_back_outside(session, "a") == "done"
+    lines = _ready(session) if (_pane(session) or {}).get("tty") == session["tty"] else None
+    return bool(lines) and stopped_by(lines) == "limit" and _type(session, AGAIN)
+
+
 def go_on_again(store: Store, room_read_at: Callable[[str | None], float | None]) -> None:
     """One look while no switch moved agy, once the account in use has room again for the family of models a session uses:
     *room_read_at* says when a reading said so, None when none did. Each session a limit of that account stopped before
@@ -649,15 +774,12 @@ def go_on_again(store: Store, room_read_at: Callable[[str | None], float | None]
                 # One from before the switch runs on the account of then: the switch brings it back.
                 if conversation is None or session["start"] is None or session["start"] < since or not reachable(session):
                     continue
-                written, shown = _written_at(conversation), _pane(session)
-                if written is None or len(_again_times(conversation)) >= AGAIN_MOST or shown is None \
-                        or shown["tty"] != session["tty"]:
+                written = _written_at(conversation)
+                if written is None or len(_again_times(conversation)) >= AGAIN_MOST \
+                        or (room_read_at(family(session["pid"], conversation)) or 0) < written + REFUSAL:
                     continue
-                if (room_read_at(family(session["pid"], conversation)) or 0) < written + REFUSAL:
-                    continue
-                lines = _ready(session)
-                if lines and stopped_by(lines) == "limit" and _type(session, AGAIN):
+                if _go_on(session):
                     _went_on_again(conversation)
-                    log(f"{conversation} goes on after the limit's reset, in {session['tmux'][1]}")
+                    log(f"{conversation} goes on after the limit's reset, in {session['tty']}")
     except files.Busy:
         return

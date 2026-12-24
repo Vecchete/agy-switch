@@ -4,14 +4,18 @@ agy's session (fake_session.py) that shows what agy 1.6.3 shows and keeps the si
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import json
 import os
+import shlex
+import socketserver
 import struct
 import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -30,6 +34,8 @@ AGAIN = ("Resume after the limit's reset: this session's Google account reached 
          "Continue where you left off. Check what was already done before you repeat a step.")
 ANA, BOB = "ana@example.com", "bob@example.com"
 RULER = "─" * 40
+COMES, STAYS = ("1 agy session comes along, once it waits for you.",
+                "1 agy session running started on the previous account: restart it to move.")
 
 
 class SessionsRig(Rig):
@@ -134,7 +140,7 @@ class ASwitch(SessionsRig):
                                          f"--conversation={self.lines(started=False)[0]['conversation']}"])
         self.assertEqual(after["cwd"], str(self.work))
         self.assertEqual(self.messages(), [(ANA, "first question")], "its last turn ended well: no message")
-        self.assertIn("1 agy session in tmux comes along, once it waits for you.", answer["notes"])
+        self.assertIn(COMES, answer["notes"])
         self.assertFalse([note for note in answer["notes"] if "restart" in note], answer)
         self.ask("second question")
         self.assertEqual(self.messages()[-1], (BOB, "second question"))
@@ -170,7 +176,7 @@ class ASwitch(SessionsRig):
         self.ask("first question")
         answer = self.call("use", "bob")
         self.assertEqual(answer["message"], "agy uses bob from its next session.")
-        self.assertIn("1 agy session in tmux comes along, once it waits for you.", answer["notes"])
+        self.assertIn(COMES, answer["notes"])
         self.wait_for(lambda: len(self.starts()) == 2)
         self.assertEqual(self.starts()[1]["account"], BOB)
         self.wait_for(lambda: "followed the switch" in (self.store / ".sessions.log").read_text())
@@ -583,6 +589,241 @@ class AFamily(SessionsRig):
         self.assertIn("agy uses ana", self.call("watch", "--refused", "limit", env=self.later(500))["message"])
 
 
+class Service(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """Stands in for the agy-switch-remote service: it keeps each request, and answers ANSWER. With "resumed" it does what
+    the service does, in the terminal of the session, which TERMINALS has the other end of."""
+    daemon_threads = True
+
+    def __init__(self, path: Path, answer: str) -> None:
+        self.requests: list[list[str]] = []
+        self.terminals: dict[str, int] = {}
+        self.answer = answer
+        super().__init__(str(path), ServiceRequest)
+
+
+class ServiceRequest(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        words = self.rfile.readline().decode().split()
+        self.server.requests.append(words)
+        if self.server.answer == "resumed":
+            _verb, pid, _start, conversation, kind, program = words
+            terminal = self.server.terminals[os.readlink(f"/proc/{pid}/fd/0")]
+            for _ in range(2):
+                os.write(terminal, b"\x04")
+                time.sleep(0.3)
+            while sessions._alive(int(pid)):
+                time.sleep(0.05)
+            time.sleep(0.5)
+            line = shlex.join([base64.b64decode(program).decode(), f"--conversation={conversation}", "-i",
+                               {"c": CARRY_ON, "a": AGAIN}[kind]])
+            os.write(terminal, b"\x15" + line.encode() + b"\r")
+        self.wfile.write(self.server.answer.encode() + b"\n")
+
+
+class OutsideRig(SessionsRig):
+    """A session at a shell in a terminal outside tmux, with the agy-switch-remote service."""
+
+    def service(self, answer: str = "resumed") -> Service:
+        service = Service(self.base / "remote.sock", answer)
+        self.addCleanup(service.server_close)
+        self.addCleanup(service.shutdown)
+        threading.Thread(target=service.serve_forever, daemon=True).start()
+        self.env["AGY_SWITCH_REMOTE_SOCKET"] = str(self.base / "remote.sock")
+        self.asked = service
+        return service
+
+    def at_a_shell(self, line: str = "agy") -> None:
+        """LINE at a bash in a terminal of its own, whose agy answers a first question."""
+        self.master, slave = os.openpty()
+        self.addCleanup(os.close, self.master)
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+        self.tty = os.ttyname(slave)
+        self.asked.terminals[self.tty] = self.master
+        shell = subprocess.Popen(["bash", "--noprofile", "--norc", "-i"], stdin=slave, stdout=slave, stderr=slave,
+                                 env=self.env, cwd=self.work, start_new_session=True,
+                                 preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+        os.close(slave)
+        self.addCleanup(shell.wait)
+        self.addCleanup(shell.kill)
+        threading.Thread(target=self.drain, args=(self.master,), daemon=True).start()
+        os.write(self.master, line.encode() + b"\r")
+        self.wait_for(self.starts)
+        self.say("first question")
+
+    @staticmethod
+    def drain(master: int) -> None:
+        try:
+            while os.read(master, 65536):
+                pass
+        except OSError:
+            pass
+
+    def say(self, text: str) -> None:
+        before = len(self.messages())
+        os.write(self.master, text.encode() + b"\r")
+        self.wait_for(lambda: len(self.messages()) > before)
+        time.sleep(0.5)
+
+    def refused(self) -> None:
+        self.limited(ANA)
+        self.say("more work")
+
+    def key_at(self, seconds: float) -> None:
+        """The last key its person pressed there, SECONDS from now."""
+        os.utime(self.tty, (time.time() + seconds,) * 2)
+
+
+class Outside(OutsideRig):
+    def test_one_that_a_limit_stopped_comes_back_through_the_service(self):
+        service = self.service()
+        self.at_a_shell("agy --effort high")
+        self.refused()
+        first = self.starts()[0]
+        started = Path(f"/proc/{first['pid']}/stat").read_text().rpartition(")")[2].split()[19]
+        notes = self.rotate()["notes"]
+        self.assertIn(COMES, notes)
+        self.assertNotIn(STAYS, notes)
+        self.wait_for(lambda: len(self.messages()) == 3)
+        self.assertEqual(self.messages()[2], (BOB, CARRY_ON))
+        self.assertEqual(service.requests, [["resume", str(first["pid"]), started, self.lines()[-1]["conversation"], "c",
+                                             base64.b64encode(b"agy").decode()]])
+
+    def test_after_a_switch_by_hand_too(self):
+        self.service()
+        self.at_a_shell()
+        self.refused()
+        self.key_at(-60)
+        self.assertIn(COMES, self.call("use", "bob")["notes"])
+        self.wait_for(lambda: len(self.messages()) == 3)
+        self.assertEqual(self.messages()[2], (BOB, CARRY_ON))
+
+    def test_one_that_was_answered_stays_until_its_account_refuses_it(self):
+        service = self.service()
+        self.at_a_shell()
+        self.assertIn(STAYS, self.rotate()["notes"])
+        self.assertEqual(service.requests, [])
+        self.refused()
+        self.call("watch", env=self.later(400))
+        self.wait_for(lambda: len(self.messages()) == 3)
+        self.assertEqual(self.messages()[2], (BOB, CARRY_ON))
+
+    def stopped_with_no_room_anywhere(self) -> None:
+        self.call("auto", "on")
+        self.at_a_shell()
+        for email in (ANA, BOB):
+            self.usage(email, family("Gemini", 0, 0.4))
+        self.refused()
+        self.call("watch", env=self.later(100))
+        self.assertEqual(self.asked.requests, [])
+        self.usage(ANA, family("Gemini", 0.9, 0.4))
+
+    def test_it_goes_on_once_its_own_account_has_room_again(self):
+        service = self.service()
+        self.stopped_with_no_room_anywhere()
+        self.limited()
+        self.call("watch", env=self.later(500))
+        self.wait_for(lambda: len(self.messages()) == 3)
+        self.assertEqual(self.messages()[2], (ANA, AGAIN))
+        self.assertEqual([request[4] for request in service.requests], ["a"])
+        self.call("watch", env=self.later(900))
+        self.assertEqual(len(service.requests), 1, "its turn was answered")
+
+    def test_three_times_in_six_hours_while_it_is_refused_again(self):
+        service = self.service()
+        self.stopped_with_no_room_anywhere()
+        for look in range(1, 6):
+            self.call("watch", env=self.later(500 * look))
+            self.wait_for(lambda: len(self.messages()) == min(look, 3) + 2)
+            time.sleep(0.5)
+        self.assertEqual(len(service.requests), 3)
+
+    def test_not_with_rotation_off_nor_for_a_sign_in_google_refuses(self):
+        service = self.service()
+        self.stopped_with_no_room_anywhere()
+        self.call("auto", "off")
+        self.call("watch", env=self.later(500))
+        self.call("auto", "on")
+        (self.fake / "refusal").write_text("⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.")
+        self.say("once more")
+        self.call("watch", env=self.later(900))
+        self.assertEqual(service.requests, [])
+
+
+class OutsideAMomentToWait(OutsideRig):
+    def held(self) -> None:
+        self.rotate()
+        self.assertEqual(self.asked.requests, [])
+
+    def comes(self) -> None:
+        self.call("watch", env=self.later(400))
+        self.wait_for(lambda: len(self.messages()) == 3)
+
+    def test_it_waits_while_its_person_is_at_the_keyboard(self):
+        self.service()
+        self.at_a_shell()
+        self.refused()
+        self.key_at(60)
+        self.held()
+        self.comes()
+
+    def test_it_waits_while_a_command_of_it_runs_in_the_background(self):
+        self.service()
+        (self.fake / "command").write_text("sleep 300")
+        self.at_a_shell()
+        (self.fake / "command").unlink()
+        self.refused()
+        self.held()
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdigit() and (entry / "cmdline").read_bytes() == b"sleep\x00300\x00":
+                os.kill(int(entry.name), 9)
+        self.comes()
+
+    def test_it_waits_while_another_program_is_in_front(self):
+        self.service()
+        self.at_a_shell()
+        self.refused()
+        os.kill(self.starts()[0]["pid"], 19)
+        self.held()
+
+    def test_keys_it_did_not_end_on_are_pressed_again_only_after_its_persons_next_one(self):
+        service = self.service("later")
+        self.at_a_shell()
+        self.refused()
+        self.assertIn(COMES, self.rotate()["notes"])
+        for look in (400, 800):
+            self.call("watch", env=self.later(look))
+        self.assertEqual(len(service.requests), 1, "they fell on a draft")
+        self.key_at(1000)
+        self.call("watch", env=self.later(1100))
+        self.assertEqual(len(service.requests), 2)
+
+    def test_one_the_service_refuses_is_the_note(self):
+        service = self.service("refused others")
+        self.at_a_shell()
+        self.refused()
+        notes = self.rotate()["notes"]
+        self.assertIn(STAYS, notes)
+        self.assertNotIn(COMES, notes)
+        self.call("watch", env=self.later(400))
+        self.assertEqual(len(service.requests), 1)
+
+    def test_a_refusal_of_the_moment_is_asked_again(self):
+        service = self.service("refused foreground")
+        self.at_a_shell()
+        self.refused()
+        self.assertIn(COMES, self.rotate()["notes"])
+        self.call("watch", env=self.later(400))
+        self.assertEqual(len(service.requests), 2)
+
+    def test_a_shell_that_finds_no_agy_gets_the_program_it_runs(self):
+        service = self.service("later")
+        self.at_a_shell(f"PATH=/usr/bin:/bin {self.base}/bin/agy")
+        self.refused()
+        self.rotate()
+        self.assertEqual(base64.b64decode(service.requests[0][5]).decode(),
+                         os.readlink(f"/proc/{self.starts()[0]['pid']}/exe"))
+
+
 class LeftAlone(SessionsRig):
     def answer(self) -> dict:
         answer = self.rotate()
@@ -598,7 +839,7 @@ class LeftAlone(SessionsRig):
         self.addCleanup(session.wait)
         self.addCleanup(session.kill)
         self.wait_for(self.starts)
-        self.assertIn("1 agy session running started on the previous account: restart it to move.", self.answer()["notes"])
+        self.assertIn(STAYS, self.answer()["notes"])
 
     def test_one_with_another_home(self):
         home = self.base / "another"
@@ -643,7 +884,7 @@ class LeftAlone(SessionsRig):
 
     def test_an_agy_acp_of_another_program_is(self):
         self.agy_that_waits("acp")
-        self.assertIn("1 agy session running started on the previous account: restart it to move.",
+        self.assertIn(STAYS,
                       self.rotate()["notes"])
 
 
