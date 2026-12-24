@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import functools
 import json
 import os
 import re
@@ -68,9 +69,18 @@ def readings(store: Store, accounts: list[dict[str, Any]], *, refresh: bool) -> 
     return found
 
 
+def _has_room(group: dict[str, Any], found: dict[str, dict[str, Any]], account: dict[str, Any],
+              families: set[str] | None = None) -> bool:
+    """Whether an account of *group* has room by the readings *found*, for the *families* of models alone where given."""
+    return rotation.room(account, found.get(account["id"], {}), five_hour=bool(group.get("five_hour")),
+                         families=families)[0]
+
+
 def _refuse(store: Store, account: dict[str, Any], kind: str, until: float | None = None) -> None:
     account["refused_until"] = until if until and until > now() else now() + REFUSED_FOR.get(kind, ENDED_FOR)
     account["refused_for"] = kind
+    # A limit is one of a family of models: that of the sessions it stopped, where they tell.
+    account["refused_families"] = sorted(sessions.families_in_use()[0]) if kind == "limit" else []
     store.save(account)
 
 
@@ -226,7 +236,7 @@ def group_use(store: Store, name: str) -> dict[str, Any]:
     group = store.group(state, name)
     chosen = None
     if group.get("auto"):
-        chosen = rotation.best(store, name, readings(store, accounts, refresh=False))
+        chosen = rotation.best(store, name, functools.partial(_has_room, group, readings(store, accounts, refresh=False)))
     if chosen is None:
         chosen = next((account for account in accounts if account["id"] == group.get("active")), None) or accounts[0]
     if state["active_group"] == name and group.get("active") == chosen["id"] and is_live(chosen):
@@ -482,26 +492,26 @@ def watch(store: Store, *, refused: str | None = None, until: float | None = Non
     """One look at the active group: with rotation on and no room left on the account in use, the best one. *refused* is
     what that account refused a session for, as a program that runs agy says, until *until* when agy named the moment.
     Then the agy sessions in tmux: those a switch left to bring along, and those a limit stopped on the account in use,
-    once it has room again."""
+    once it has room again for the family of models each one uses."""
     result = _rotate(store, refused, until)
     if not result["changed"]:
         sessions.follow(store)
-        read_at = _room_read_at(store)
-        if read_at:
-            sessions.go_on_again(store, read_at)
+        sessions.go_on_again(store, lambda family: _room_read_at(store, family))
     return result
 
 
-def _room_read_at(store: Store) -> float | None:
-    """When the account in use was read last, with rotation on and room in every limit of it, the 5-hour one too even
-    where rotation does not count it: a request would be refused all the same. None otherwise."""
+def _room_read_at(store: Store, family: str | None) -> float | None:
+    """When the account in use was read last, with rotation on and room in every limit of *family*, of every family of
+    models for None, the 5-hour one too even where rotation does not count it: a request would be refused all the same.
+    None otherwise."""
     state = store.state()
     group = store.group(state, state["active_group"])
     account = next((each for each in store.accounts(state["active_group"]) if each["id"] == group.get("active")), None)
     if account is None or not group.get("auto"):
         return None
     reading = readings(store, [account], refresh=False)[account["id"]]
-    if reading.get("state") != "ok" or not rotation.room(account, reading, five_hour=True)[0]:
+    families = {family} if family else None
+    if reading.get("state") != "ok" or not rotation.room(account, reading, five_hour=True, families=families)[0]:
         return None
     return reading.get("at")
 
@@ -513,7 +523,9 @@ def follow_switch(store: Store) -> dict[str, Any]:
 
 
 def _rotate(store: Store, refused: str | None, until: float | None) -> dict[str, Any]:
-    """Rotation's look at the active group, see watch."""
+    """Rotation's look at the active group, see watch. Where no account has room in every family of models, the sessions
+    decide: agy moves to an account where one that a limit stopped can go on, unless it can on the one in use, and only
+    to one with room for those at work."""
     notes = live.sync(store)
     state = store.state()
     name = state["active_group"]
@@ -525,10 +537,15 @@ def _rotate(store: Store, refused: str | None, until: float | None) -> dict[str,
     if not group.get("auto"):
         return {"changed": False, "message": f"Rotation is off in group {name}.", "notes": notes}
     found = readings(store, accounts, refresh=True)
-    if current is not None and rotation.room(current, found.get(current["id"], {}),
-                                             five_hour=bool(group.get("five_hour")))[0]:
+    has_room = functools.partial(_has_room, group, found)
+    if current is not None and has_room(current):
         return {"changed": False, "message": f"{current['name']} has room.", "notes": notes}
-    chosen = rotation.best(store, name, found)
+    chosen = rotation.best(store, name, has_room)
+    if chosen is None:
+        stopped, at_work = sessions.families_in_use()
+        if current is None or not any(has_room(current, {family}) for family in stopped):
+            chosen = rotation.best(store, name, lambda account: any(has_room(account, {family, *at_work})
+                                                                    for family in stopped))
     if chosen is None:
         return {"changed": False, "message": f"No account of group {name} has room now.", "notes": notes}
     if current is not None and chosen["id"] == current["id"]:

@@ -14,12 +14,16 @@ that failed stands above, after ⚠. Which conversation it has is the one whose 
 A session outside tmux, one with another home and one of agy's shared server stay as they are. So does every one while a
 key is in use: a key is in the environment of a shell, and the shell in the pane has none, or the one of before.
 
+Each agy program holds open a log of its own, which names the error a turn failed on and the model it uses: what tells
+of a session that no screen shows, Yep Anywhere's `agy acp` for one, and of the family of models each one uses.
+
 .sessions.json in the store, under its own lock, keeps which sessions went on without a switch, and .sessions.log what
 was done.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -28,9 +32,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
-from . import daemon, files
+from . import daemon, files, rotation
 from .store import Store, now
 
 #: What a session that a limit stopped goes on with after a switch, in the words dev-ai's Yep Anywhere says it in.
@@ -67,7 +71,16 @@ LIMITED = re.compile(r"(?:(?:Individual|Third-party|Weekly) quota reached"
 REFUSED = re.compile(r"(?:Authentication expired|Request had invalid authentication credentials|Verification Required)",
                      re.I)
 _FAILED = re.compile(r"^⚠\ufe0f? (?:[A-Z_]+ \(code \d+\): )?(.*)$")
-_CONVERSATION = re.compile(r"^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.lock$")
+#: The log an agy program holds open, named after the day it started. In it the line of a turn that failed, with the month
+#: and the day, the time and the error, and the lines that name the model: at its start, for one its person took since,
+#: and for a session of `agy acp`.
+_LOG_NAME = re.compile(r"/(?:cli|acp-server)-(\d{8})_[\d-]+\.log$")
+_TURN_FAILED = re.compile(r"^E(\d{4}) (\d\d):(\d\d):(\d\d)\.\d+ +\d+ \S+\] agent executor error: (.*)$")
+_MODEL = re.compile(r"\] (?:Propagating selected model override to backend: label=\"|Setting default model override: "
+                    r"|Switching model in session (\S+) to: )(.+)$")
+#: What it holds open of a conversation: the lock of a session in a terminal, and the database, all that `agy acp` holds.
+_LOCKED, _DATABASE = (re.compile(rf"{folder}/([0-9a-f]{{8}}(?:-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}})\.{ending}")
+                      for folder, ending in (("presence", "lock"), ("conversations", "db")))
 
 #: The shells a line can be typed in, and those that take `(cd FOLDER && agy)`.
 SHELLS = frozenset({"bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "yash"})
@@ -77,6 +90,8 @@ _STATE, _LOCK, _FOLLOW, _LOG = ".sessions.json", ".sessions.lock", ".sessions.fo
 QUIET, KEEP, STEP = 1.0, 3600.0, 10.0
 #: agy tries a refused request again for a while before it shows the limit, and its conversation tells of neither.
 REFUSAL = 60.0
+#: How long after its last step a session counts as at work, and how much of the end of a file is read.
+LATELY, TAIL = 3600.0, 1 << 24
 
 
 # Processes ---------------------------------------------------------------------------------------------------------
@@ -175,10 +190,47 @@ def options_of(words: list[str]) -> list[str]:
     return kept
 
 
+def _held(pid: int) -> list[str]:
+    """The conversations agy program *pid* holds: that of a session in a terminal by its lock, those of `agy acp`, which
+    takes none, by their databases."""
+    folder = os.path.realpath(str(files.agy_dir())) + os.sep
+    paths = [path[len(folder):] for path in map(os.path.realpath, _links(pid)) if path.startswith(folder)]
+    for kind in (_LOCKED, _DATABASE):
+        found = {match.group(1) for match in map(kind.fullmatch, paths) if match}
+        if found:
+            return sorted(found)
+    return []
+
+
+def _log_of(pid: int) -> str:
+    """The path of the log agy program *pid* holds open, empty without one."""
+    return next(filter(_LOG_NAME.search, _links(pid)), "")
+
+
+def _lines(path: str | Path) -> list[str]:
+    """The lines of the file at *path*, the last one first: none of a file that can't be read."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(max(handle.seek(0, os.SEEK_END) - TAIL, 0))
+            return handle.read().decode("utf-8", "replace").split("\n")[::-1]
+    except OSError:
+        return []
+
+
+def _steps(conversation: str) -> Iterator[dict[str, Any]]:
+    """The steps of *conversation*, the last one first."""
+    for line in _lines(_transcript(conversation)):
+        try:
+            step = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(step, dict):
+            yield step
+
+
 def lone_sessions() -> list[dict[str, Any]]:
     """This user's agy sessions in a terminal, with this home: each one's pid, words, start, terminal, tmux pane, folder,
     and the conversation it holds, None before its first message."""
-    presence = os.path.realpath(str(files.agy_dir() / "presence")) + os.sep
     found = []
     programs = daemon.agy_programs()
     # A session of agy's shared server, off by default, holds no conversation: the server does.
@@ -195,8 +247,7 @@ def lone_sessions() -> list[dict[str, Any]]:
         if not re.match(r"^/dev/(?:pts/|tty)[0-9]+$", terminal) \
                 or os.path.realpath(environ.get("HOME") or "/") != os.path.realpath(str(files.home())):
             continue
-        held = [match.group(1) for link in _links(pid) if os.path.realpath(link).startswith(presence)
-                for match in [_CONVERSATION.match(os.path.basename(link))] if match]
+        held = _held(pid)
         if shared and not held:
             continue
         socket, pane = environ.get("TMUX", "").split(",")[0], environ.get("TMUX_PANE", "")
@@ -204,6 +255,49 @@ def lone_sessions() -> list[dict[str, Any]]:
                       "conversation": held[0] if held else None,
                       "tmux": (socket, pane) if socket.startswith("/") and re.fullmatch(r"%[0-9]+", pane) else None})
     return found
+
+
+def refused_at(pid: int, conversation: str) -> tuple[float, str] | None:
+    """When its account stopped the last turn of *conversation*, which *pid* holds, and by what, "limit" or "sign-in": by
+    the last error in the log of *pid*. None for a turn that was answered or failed on another error, and once the
+    conversation went on."""
+    log, written = _log_of(pid), _written_at(conversation)
+    error = next(filter(None, map(_TURN_FAILED.match, _lines(log))), None)
+    if error is None or written is None or next(_steps(conversation), {}).get("type") == "PLANNER_RESPONSE":
+        return None
+    date, *time_of_day, said = error.groups()
+    # The line names no year: the one of the start, or the next.
+    day = _LOG_NAME.search(log).group(1)
+    year = int(day[:4]) + (date < day[4:])
+    at = time.mktime((year, int(date[:2]), int(date[2:]), *map(int, time_of_day), 0, 0, -1))
+    kind = "limit" if LIMITED.search(said) else "sign-in" if REFUSED.search(said) else None
+    # The message may have been written in the same second.
+    return (at, kind) if kind and written < at + 1 else None
+
+
+def family(pid: int, conversation: str) -> str | None:
+    """The family of the model *pid* uses in *conversation*: of the last one its log names, or that its last answer came
+    from where another agy holds the same log, as two do that start in the same second. None when nothing names one."""
+    log = _log_of(pid)
+    if not any(log in _links(other) for other, _words in daemon.agy_programs() if other != pid):
+        for line in _lines(log):
+            match = _MODEL.search(line)
+            if match and match.group(1) in (None, conversation):
+                return rotation.family_of(match.group(2))
+    return rotation.family_of(next((str(step["model"]) for step in _steps(conversation) if step.get("model")), None))
+
+
+def families_in_use() -> tuple[set[str], set[str]]:
+    """The families of models of the sessions this home's agy programs hold: of those that a limit of their account
+    stopped, and of the others at work lately."""
+    stopped, at_work = set(), set()
+    for pid, _words in daemon.agy_programs():
+        for conversation in _held(pid):
+            if (refused_at(pid, conversation) or (0, None))[1] == "limit":
+                stopped.add(family(pid, conversation))
+            elif time.time() - (_written_at(conversation) or 0) < LATELY:
+                at_work.add(family(pid, conversation))
+    return stopped - {None}, at_work - {None}
 
 
 # What was done -----------------------------------------------------------------------------------------------------
@@ -314,11 +408,14 @@ def stopped_by(lines: list[str]) -> str | None:
     return "sign-in" if said and REFUSED.match(said.group(1)) else None
 
 
+def _transcript(conversation: str) -> Path:
+    return files.agy_dir() / "brain" / conversation / ".system_generated" / "logs" / "transcript_full.jsonl"
+
+
 def _written_at(conversation: str) -> float | None:
     """When the last step of the conversation was written. Its database says nothing: any other agy touches it."""
-    logs = files.agy_dir() / "brain" / conversation / ".system_generated" / "logs"
     try:
-        return (logs / "transcript_full.jsonl").stat().st_mtime
+        return _transcript(conversation).stat().st_mtime
     except OSError:
         return None
 
@@ -538,9 +635,10 @@ def follow_in_background() -> bool:
     return True
 
 
-def go_on_again(store: Store, read_at: float) -> None:
-    """One look while no switch moved agy, once the account in use has room again, as a reading of *read_at* says: each
-    session a limit of that account stopped before gets AGAIN at its prompt, AGAIN_MOST times in AGAIN_IN seconds."""
+def go_on_again(store: Store, room_read_at: Callable[[str | None], float | None]) -> None:
+    """One look while no switch moved agy, once the account in use has room again for the family of models a session uses:
+    *room_read_at* says when a reading said so, None when none did. Each session a limit of that account stopped before
+    gets AGAIN at its prompt, AGAIN_MOST times in AGAIN_IN seconds."""
     since = switched_at(store)
     if not _on_a_sign_in(store):
         return
@@ -552,8 +650,10 @@ def go_on_again(store: Store, read_at: float) -> None:
                 if conversation is None or session["start"] is None or session["start"] < since or not reachable(session):
                     continue
                 written, shown = _written_at(conversation), _pane(session)
-                if written is None or read_at < written + REFUSAL or len(_again_times(conversation)) >= AGAIN_MOST \
-                        or shown is None or shown["tty"] != session["tty"]:
+                if written is None or len(_again_times(conversation)) >= AGAIN_MOST or shown is None \
+                        or shown["tty"] != session["tty"]:
+                    continue
+                if (room_read_at(family(session["pid"], conversation)) or 0) < written + REFUSAL:
                     continue
                 lines = _ready(session)
                 if lines and stopped_by(lines) == "limit" and _type(session, AGAIN):

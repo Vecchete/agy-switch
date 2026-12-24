@@ -2,16 +2,19 @@
 
 It reads the sign-in once as it starts, as agy 1.6.3 does, and shows what that agy shows: the messages, its prompt
 between two rulers and the line of hints below. It names itself `agy` in /proc, holds the lock of its conversation once
-it has one, and writes a step of the conversation for each message. Ctrl+D ends it, twice, over an empty prompt.
+it has one, and writes a step of the conversation for each message, with the model of each answer. The log it holds open,
+named by the second it started in, names its model too, and the error of a message that Google refuses. Ctrl+D ends it,
+twice, over an empty prompt.
 
 FAKE_AGY_DIR holds its record, `sessions`, one line for each start and each message with the account it went out on, and
 what the test decides:
-    limited      the accounts, one a line, whose messages Google refuses
+    limited      the accounts, one a line, whose messages Google refuses, "ACCOUNT Claude" for those of its Claude alone
     refusal      what agy shows then (default its words for a quota that is used up)
     slow         a turn goes on while this file is there
     tasks        this many tasks run in the background
     one-press    Ctrl+D ends it at once
     placeholder  what agy itself writes at an empty prompt
+    one-log      every session writes in the log of this name, as those do that start in the same second
 """
 
 from __future__ import annotations
@@ -32,6 +35,8 @@ from pathlib import Path
 STATE = Path(os.environ.get("FAKE_AGY_DIR") or ".")
 HOME = Path(os.environ.get("HOME") or ".")
 CLI = HOME / ".gemini" / "antigravity-cli"
+#: The model agy uses on its own, and those of its option --model.
+MODEL, MODELS = "Gemini 3.8 Pro (High)", {"--model=claude-opus-5-5": "Claude Opus 5.5"}
 REFUSAL = ("⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase "
            "your limits. Your quota will reset after 2h59m58s.\nError ID: 0738f14c-3")
 
@@ -60,6 +65,15 @@ class Session:
         self.draft = ""
         self.leaving = 0.0
         self.working = False
+        self.model = next((MODELS[word] for word in argv if word in MODELS), MODEL)
+        (CLI / "log").mkdir(parents=True, exist_ok=True)
+        name = said("one-log") or time.strftime(f"cli-%Y%m%d_%H%M%S{os.getpid()}.log")
+        self.log = open(CLI / "log" / name, "a", encoding="utf-8")
+        self.logged("I", f'model_config_manager.go:379] Propagating selected model override to backend: label="{self.model}"')
+
+    def logged(self, level: str, words: str) -> None:
+        self.log.write(time.strftime(f"{level}%m%d %H:%M:%S.000001     607 ") + words + "\n")
+        self.log.flush()
 
     def note(self, **what) -> None:
         with open(STATE / "sessions", "a", encoding="utf-8") as handle:
@@ -79,7 +93,8 @@ class Session:
 
     def step(self, kind: str, text: str) -> None:
         with open(self.steps(), "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"type": kind, "status": "DONE", "content": text}) + "\n")
+            handle.write(json.dumps({"type": kind, "status": "DONE", "content": text,
+                                     **({"model": self.model} if kind == "PLANNER_RESPONSE" else {})}) + "\n")
 
     def send(self, text: str) -> None:
         if self.conversation is None:
@@ -92,8 +107,10 @@ class Session:
         while (STATE / "slow").exists():
             time.sleep(0.05)
         self.working = False
-        if self.account in said("limited").splitlines():
+        if {self.account, f"{self.account} {self.model.split()[0]}"} & set(said("limited").splitlines()):
             self.messages.append(said("refusal") or REFUSAL)
+            self.logged("E", "errorreport.go:271] agent executor error: generating and executing: transport error: "
+                        + self.messages[-1].split("\n")[0].partition(": ")[2])
         else:
             self.messages.append(f"  REPLY on {self.account}")
             self.step("PLANNER_RESPONSE", "REPLY")
@@ -113,7 +130,7 @@ class Session:
         prompt = f"> {self.draft or said('placeholder')}"
         hint = "press ctrl+d again to exit" if self.leaving else "esc to cancel" if self.working \
             else "" if self.draft else "? for shortcuts"
-        status = "Gemini 3.8 Pro (High)" + (f" · {tasks} task(s) · /tasks" if tasks else "")
+        status = self.model + (f" · {tasks} task(s) · /tasks" if tasks else "")
         below = [ruler, *textwrap.wrap(prompt, width - 1), ruler,
                  *([*(f"  ● sleep {number} running" for number in range(tasks)), ruler] if tasks else []),
                  hint + status.rjust(width - len(hint) - 1) if len(hint + status) < width - 1 else hint]

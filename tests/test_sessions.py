@@ -10,15 +10,17 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from support import ROOT, Rig, family, token_for
 
 sys.path.insert(0, str(ROOT))
-from agy_switch import sessions  # noqa: E402
+from agy_switch import rotation, sessions  # noqa: E402
 
 CARRY_ON = ("Resume after the account change: this session's Google account reached its usage limit, and the last turn "
             "stopped before its end. Antigravity now runs on another account. "
@@ -62,12 +64,13 @@ class SessionsRig(Rig):
         self.type(line, name)
 
     def type(self, text: str, name: str = "agy", *, enter: bool = True) -> None:
-        self.tmux("send-keys", "-t", name, "-l", text)
+        # The session of that name: a window is named after its program, agy, too.
+        self.tmux("send-keys", "-t", f"={name}:", "-l", text)
         if enter:
-            self.tmux("send-keys", "-t", name, "Enter")
+            self.tmux("send-keys", "-t", f"={name}:", "Enter")
 
     def screen(self, name: str = "agy") -> str:
-        return self.tmux("capture-pane", "-p", "-t", name)
+        return self.tmux("capture-pane", "-p", "-t", f"={name}:")
 
     def lines(self, *, started: bool | None = None) -> list[dict]:
         """What the stand-ins noted: their starts, or their messages with STARTED False."""
@@ -103,12 +106,15 @@ class SessionsRig(Rig):
         self.assertTrue(answer["changed"], answer)
         return answer
 
-    def agy_that_waits(self, *words: str) -> None:
-        """An `agy WORDS` that does nothing: a shell under its name, which runs a script named as its first word."""
+    def agy_that_waits(self, *words: str, holds: tuple = ()) -> None:
+        """An `agy WORDS` that does nothing but hold the files HOLDS open: a shell under its name, which runs a script
+        named as its first word."""
         folder = self.base / "waits"
         folder.mkdir(exist_ok=True)
-        (folder / words[0]).write_text("read _\n")
-        process = subprocess.Popen(["agy", *words], executable="/bin/sh", cwd=folder, stdin=subprocess.PIPE)
+        opens = "".join(f"exec {number}>>'{path}'\n" for number, path in enumerate(holds, 7))
+        (folder / words[0]).write_text(f"{opens}read _\n")
+        process = subprocess.Popen(["agy", *words], executable="/bin/sh", cwd=folder, stdin=subprocess.PIPE,
+                                   env={**os.environ, "HOME": str(self.home)})
         self.addCleanup(process.wait)
         self.addCleanup(process.stdin.close)
 
@@ -402,6 +408,181 @@ class AReset(SessionsRig):
         self.assertEqual(len(self.messages()), 1)
 
 
+class AFamily(SessionsRig):
+    """agy counts its limits by family of models, and a session needs its own family alone."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.left(ana=(0.8, 0.8), bob=(0.8, 0.8))
+        self.call("auto", "on")
+
+    def left(self, **accounts: tuple[float, float]) -> None:
+        """What each account has left of its week: of Gemini, then of Claude and GPT."""
+        for name, (gemini, claude) in accounts.items():
+            self.usage(f"{name}@example.com", family("Gemini Models", 0.9, gemini),
+                       family("Claude and GPT models", 0.9, claude))
+
+    def session(self, *words: str, name: str = "agy") -> None:
+        """A session in the pane NAME whose first question was answered."""
+        self.pane("agy", *words, name=name)
+        self.wait_for(lambda: "? for shortcuts" in self.screen(name))
+        self.ask("first question", name)
+
+    def refused(self, name: str = "agy") -> None:
+        """The session in the pane NAME asks more, and its account refuses it."""
+        self.ask("more work", name)
+        self.wait_for(lambda: "quota reached" in self.screen(name))
+
+    def watch(self, after: float) -> dict:
+        return self.call("watch", env=self.later(after))
+
+    def test_a_session_goes_on_once_its_own_has_room(self):
+        self.session()
+        self.limited(ANA)
+        self.left(ana=(0, 0), bob=(0, 0))
+        self.refused()
+        self.assertFalse(self.watch(100)["changed"])
+        self.assertEqual(len(self.messages()), 2)
+        self.left(ana=(0.9, 0), bob=(0, 0))
+        self.limited()
+        self.watch(500)
+        self.wait_for(lambda: len(self.messages()) == 3)
+        self.assertEqual(self.messages()[2], (ANA, AGAIN))
+
+    def test_it_goes_on_where_it_is_though_an_earlier_account_could_serve_it(self):
+        self.call("order", "bob", "ana")
+        self.call("auto", "off")
+        self.call("use", "ana")
+        self.call("auto", "on")
+        self.session()
+        self.limited(ANA)
+        self.left(ana=(0, 0), bob=(0, 0))
+        self.refused()
+        self.watch(100)
+        self.left(ana=(0.9, 0), bob=(0.9, 0))
+        self.limited()
+        self.assertFalse(self.watch(500)["changed"])
+        self.wait_for(lambda: len(self.messages()) == 3)
+        self.assertEqual(self.messages()[2], (ANA, AGAIN))
+
+    def test_not_while_only_another_has_room(self):
+        self.session()
+        self.limited(ANA)
+        self.left(ana=(0, 0.9), bob=(0, 0))
+        self.refused()
+        self.watch(500)
+        self.assertEqual(len(self.messages()), 2)
+
+    def test_the_first_message_of_a_session_has_the_family_agy_shows(self):
+        self.limited(ANA)
+        self.left(ana=(0, 0.9), bob=(0, 0))
+        self.pane("agy", "--model=claude-opus-5-5")
+        self.begin()
+        self.refused()
+        self.limited()
+        self.watch(500)
+        self.wait_for(lambda: len(self.messages()) == 2)
+        self.assertEqual(self.messages()[1], (ANA, AGAIN))
+
+    def test_rotation_goes_where_the_one_it_stopped_has_room(self):
+        self.session()
+        self.limited(ANA)
+        self.left(ana=(0, 0), bob=(0.9, 0))
+        self.refused()
+        answer = self.watch(100)
+        self.assertEqual(answer["message"], "ana has no room left: agy uses bob from its next session.")
+        self.wait_for(lambda: len(self.messages()) == 3)
+        self.assertEqual(self.messages()[2], (BOB, CARRY_ON))
+        self.left(ana=(0.9, 0))
+        self.limited()
+        for look in (500, 900):
+            self.assertEqual(self.watch(look)["message"], "No account of group own has room now.")
+            self.assertTrue(self.accounts()["bob"]["active"], "it stays where the session works")
+
+    def test_of_two_that_it_stopped_one_goes_on_at_least(self):
+        self.session("--model=claude-opus-5-5", name="other")
+        self.session()
+        self.limited(ANA, f"{BOB} Claude")
+        self.left(ana=(0, 0), bob=(0.9, 0))
+        for name in ("agy", "other"):
+            self.refused(name)
+        self.assertTrue(self.watch(100)["changed"])
+        self.wait_for(lambda: len(self.messages()) == 6)
+        self.assertEqual({account for account, message in self.messages()[4:]}, {BOB})
+        self.wait_for(lambda: "REPLY on bob" in self.screen() and "? for shortcuts" in self.screen("other"))
+        self.left(ana=(0, 0.9))
+        self.assertFalse(self.watch(500)["changed"], "the one at work would stop there")
+
+    def test_it_stays_where_another_session_at_work_would_stop(self):
+        self.session("--model=claude-opus-5-5", name="other")
+        self.session()
+        self.limited(f"{ANA} Gemini")
+        self.left(ana=(0, 0.9), bob=(0.9, 0))
+        self.refused()
+        self.assertFalse(self.watch(100)["changed"])
+        self.assertTrue(self.accounts()["ana"]["active"])
+
+    def test_two_that_started_in_the_same_second_share_a_log(self):
+        (self.fake / "one-log").write_text(time.strftime("cli-%Y%m%d_%H%M%S.log"))
+        self.session()
+        self.session("--model=claude-opus-5-5", name="other")
+        self.limited(ANA)
+        self.left(ana=(0, 0), bob=(0.9, 0))
+        self.refused()
+        self.assertFalse(self.watch(100)["changed"], "the one on Claude was answered: it counts as at work, not as stopped")
+        self.refused("other")
+        self.assertTrue(self.watch(500)["changed"], "the one on Gemini goes on there")
+
+    def test_one_that_waited_for_hours_holds_nothing(self):
+        self.session("--model=claude-opus-5-5", name="other")
+        steps = next(self.agy_dir.glob("brain/*/.system_generated/logs/transcript_full.jsonl"))
+        os.utime(steps, (time.time() - 3 * 3600,) * 2)
+        self.session()
+        self.limited(f"{ANA} Gemini")
+        self.left(ana=(0, 0.9), bob=(0.9, 0))
+        self.refused()
+        self.assertTrue(self.watch(100)["changed"])
+
+    def test_with_no_session_stopped_it_stays(self):
+        self.session()
+        self.left(ana=(0, 0), bob=(0.9, 0))
+        self.assertEqual(self.watch(100)["message"], "No account of group own has room now.")
+
+    def test_an_account_with_room_in_all_goes_first(self):
+        self.session()
+        self.limited(ANA)
+        self.set_token(token_for("cid@example.com"))
+        self.left(ana=(0, 0), bob=(0.9, 0), cid=(0.9, 0.9))
+        self.call("list")
+        self.set_token(token_for(ANA))
+        self.call("list")
+        self.refused()
+        self.assertIn("agy uses cid", self.watch(100)["message"])
+
+    def test_a_session_of_another_program_counts_too(self):
+        """One of Yep Anywhere, which tells of the refusal: no terminal and no lock, but its conversation and its log."""
+        conversation, folder = "0d697ee9-6894-453c-b5f4-9c5e2d3865b8", self.agy_dir
+        steps = folder / "brain" / conversation / ".system_generated" / "logs" / "transcript_full.jsonl"
+        for each in (steps.parent, folder / "conversations", folder / "log"):
+            each.mkdir(parents=True, exist_ok=True)
+        steps.write_text("{}\n")
+        os.utime(steps, (time.time() - 5,) * 2)
+        log = folder / "log" / time.strftime("acp-server-%Y%m%d_%H%M%S-303.log")
+        log.write_text(time.strftime(
+            "I%m%d %H:%M:%S.000001      24 config_options.go:220] Setting default model override: Gemini 3.8 Pro (High)\n"
+            "E%m%d %H:%M:%S.000001     193 errorreport.go:271] agent executor error: generating and executing: transport error "
+            "(ResourceExhausted, HTTP 429): Individual quota reached. Resets in 71h59m59s.\n"))
+        self.agy_that_waits("acp", holds=(folder / "conversations" / f"{conversation}.db", log))
+        self.left(ana=(0.9, 0.9), bob=(0.9, 0))
+        self.assertIn("agy uses bob", self.call("watch", "--refused", "limit", env=self.later())["message"])
+        # Its week is up for Gemini alone: a session on Claude still goes there.
+        log.write_text(log.read_text() + time.strftime(
+            f"I%m%d %H:%M:%S.000001     325 config_options.go:48] Switching model in session {conversation} to: Claude Opus 5.5 "
+            "(enum: MODEL_PLACEHOLDER_M26)\n"))
+        self.left(ana=(0, 0.9))
+        self.assertIn("agy uses ana", self.call("watch", "--refused", "limit", env=self.later(500))["message"])
+
+
 class LeftAlone(SessionsRig):
     def answer(self) -> dict:
         answer = self.rotate()
@@ -507,6 +688,112 @@ class WhatAScreenSays(unittest.TestCase):
                            ("  You have exhausted your quota on this model.", None)):
             self.assertEqual(sessions.stopped_by(self.screen("> go on", said, "Error ID: 1")), kind, said)
             self.assertIsNone(sessions.stopped_by(self.screen("> go on", said, "> and then", "  REPLY")), said)
+
+
+class WhatALogSays(unittest.TestCase):
+    """When a limit stopped the last turn of a session, by the log it holds open."""
+    LIMIT = "transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 2h.: RESOURCE_EXHAUSTED (code 429)"
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.log, self.steps = Path(folder.name) / "cli-20261231_235000.log", Path(folder.name) / "steps"
+
+    def of_agy(self, *others: int):
+        """The agy with the pid 1 holds the log open, and so do OTHERS."""
+        return mock.patch.multiple(sessions, _links=lambda pid: ["/dev/pts/1", *([str(self.log)] if pid in (1, *others) else [])],
+                                   _transcript=lambda _id: self.steps,
+                                   daemon=mock.Mock(agy_programs=lambda: [(1, ["agy"]), (2, ["agy"])]))
+
+    def said(self, *lines: tuple[str, str], written: str = "2026-12-31 23:58:00", last: str = "USER_INPUT") -> str | None:
+        """What refused_at() makes of LINES, each its time and its words, with a conversation written last at WRITTEN, whose
+        last step is one of the type LAST."""
+        self.log.write_text("".join(f"{at}.123456     607 errorreport.go:271] {words}\n" for at, words in lines))
+        self.steps.write_text('{"type": "PLANNER_RESPONSE"}\n' + json.dumps({"type": last}) + "\n")
+        os.utime(self.steps, (time.mktime(time.strptime(written, "%Y-%m-%d %H:%M:%S")),) * 2)
+        with self.of_agy():
+            found = sessions.refused_at(1, "1")
+        return None if found is None else f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(found[0]))} {found[1]}"
+
+    def test_the_last_error_with_no_step_since(self):
+        self.assertEqual(self.said(("E1231 23:58:01", f"agent executor error: generating and executing: {self.LIMIT}")),
+                         "2026-12-31 23:58:01 limit")
+
+    def test_past_midnight_of_the_year(self):
+        self.assertEqual(self.said(("E0101 00:03:00", f"agent executor error: generating: {self.LIMIT}")),
+                         "2027-01-01 00:03:00 limit")
+
+    def test_nothing_once_the_conversation_went_on(self):
+        self.assertIsNone(self.said(("E1231 23:57:00", f"agent executor error: generating: {self.LIMIT}")))
+
+    def test_nothing_of_a_turn_that_was_answered(self):
+        """The error is of another session then, one that started in the same second."""
+        self.assertIsNone(self.said(("E1231 23:58:01", f"agent executor error: generating: {self.LIMIT}"), last="PLANNER_RESPONSE"))
+
+    def test_another_error_after_it_is_what_stopped_the_turn(self):
+        self.assertIsNone(self.said(("E1231 23:58:01", f"agent executor error: generating: {self.LIMIT}"),
+                                    ("E1231 23:59:00", "agent executor error: generating: transport error (Unavailable, "
+                                                       "HTTP 503): The model is overloaded.")))
+
+    def test_a_sign_in_google_refuses(self):
+        self.assertEqual(self.said(("E1231 23:58:01", "agent executor error: generating: transport error (Unauthenticated, HTTP "
+                                    "401): Request had invalid authentication credentials.")), "2026-12-31 23:58:01 sign-in")
+
+    def test_the_words_of_a_limit_in_another_line_are_no_error_of_a_turn(self):
+        self.assertIsNone(self.said(("I1231 23:58:01", f"quota_manager.go: {self.LIMIT}"),
+                                    ("E1231 23:58:02", f"title generator: {self.LIMIT}")))
+
+    def test_no_log_no_answer(self):
+        self.steps.write_text("")
+        with self.of_agy():
+            self.assertIsNone(sessions.refused_at(2, "1"))
+            self.assertIsNone(sessions.family(2, "1"))
+
+    def test_the_family_of_the_model_it_named_last(self):
+        started = 'I1231 23:50:01.123456     1 manager.go:379] Propagating selected model override to backend: label="Gemini 4 (High)"\n'
+        self.log = self.log.with_name("acp-server-20261231_235000-303.log")
+        for line, family in (("", "gemini"),
+                             (started.replace("Gemini 4", "Claude Opus 5.5"), "claude"),
+                             ("I1231 23:51:01.123456     1 options.go:220] Setting default model override: GPT-OSS 120B\n", "claude"),
+                             ("I1231 23:51:01.123456     1 options.go:48] Switching model in session 1 to: Claude Opus 5.5\n", "claude"),
+                             ("I1231 23:51:01.123456     1 options.go:48] Switching model in session 2 to: Claude Opus 5.5\n", "gemini"),
+                             ("I1231 23:51:01.123456     1 options.go:220] Setting default model override: Other 1\n", None)):
+            self.log.write_text(started + line + "I1231 23:52:00.123456     1 any.go:1] Claude is only named here\n")
+            self.steps.write_text('{"type": "PLANNER_RESPONSE", "model": "gpt-oss-120b"}\n')
+            with self.of_agy():
+                self.assertEqual(sessions.family(1, "1"), family, line)
+
+    def test_or_of_the_last_answer_where_the_log_is_not_its_own(self):
+        self.log.write_text('I1231 23:50:01.123456     1 manager.go:379] Propagating selected model override to backend: label="Gemini 4"\n')
+        for steps, family in (('{"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"}\n'
+                               '{"type": "PLANNER_RESPONSE", "model": "claude-opus-5-5"}\n{"type": "USER_INPUT"}\n{"cut', "claude"),
+                              ('{"type": "USER_INPUT"}\n', None), ("", None)):
+            self.steps.write_text(steps)
+            with self.of_agy(2):
+                self.assertEqual(sessions.family(1, "1"), family, steps)
+
+
+class WhichFamily(unittest.TestCase):
+    def test_by_the_name_of_a_model_or_a_limit(self):
+        for name, found in (("gemini-3.8-pro-high", "gemini"), ("Gemini · 5-hour limit", "gemini"),
+                            ("orchestrator-neon", "gemini"), ("claude-opus-5-5", "claude"), ("gpt-oss-120b", "claude"),
+                            ("Claude and GPT · Weekly limit", "claude"), ("Models · Weekly limit", None), ("", None), (None, None)):
+            self.assertEqual(rotation.family_of(name), found, name)
+
+    def test_a_limit_of_a_family_nobody_asks_for_is_no_reason(self):
+        reading = {"windows": [{"label": "Gemini · Weekly limit", "used": 20, "resets_at": None},
+                               {"label": "Claude and GPT · Weekly limit", "used": 100, "resets_at": None}]}
+        for families, room in ((None, False), ({"gemini"}, True), ({"claude"}, False), ({"gemini", "claude"}, False)):
+            self.assertEqual(rotation.room({}, reading, five_hour=True, families=families)[0], room, families)
+        unnamed = {"windows": [{"label": "Models · Weekly limit", "used": 100, "resets_at": None}]}
+        self.assertFalse(rotation.room({}, unnamed, five_hour=True, families={"gemini"})[0], "nothing says whose it is")
+
+    def test_nor_is_what_agy_was_refused_for_another_one(self):
+        later = time.time() + 900
+        for refused, families, room in ((["gemini"], {"claude"}, True), (["gemini"], {"gemini"}, False), (["gemini"], None, False),
+                                        (["gemini"], {"claude", "gemini"}, False), ([], {"claude"}, False), (None, {"claude"}, False)):
+            account = {"refused_until": later, "refused_for": "limit", "refused_families": refused}
+            self.assertEqual(rotation.room(account, {}, five_hour=True, families=families)[0], room, (refused, families))
 
 
 class WhatItRanWith(unittest.TestCase):

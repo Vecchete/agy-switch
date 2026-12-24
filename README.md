@@ -128,7 +128,7 @@ A session that a usage limit stopped goes on with a message:
 > Continue where you left off. Check what was already done before you repeat a step.
 
 When no other account had room, nothing switches. With rotation on, the session then goes on in the same way once its
-own account has room again, 3 times in 6 hours at most.
+own account has room again for the models it uses, 3 times in 6 hours at most.
 
 These stay on the account they started with, and a switch says how many there are: a session outside tmux, one of
 another program, and every session while a key is in use. Restart them to move. In Yep Anywhere, dev-ai brings the
@@ -146,6 +146,10 @@ rotation moves only within it. `group use G` switches to group G; a group withou
 `agy-switch auto on` turns it on for the active group, and a timer looks every 5 minutes. When a family of models of
 the account in use has no room left in its week, or in its 5 hours unless `auto 5-hour off`, agy moves to the first
 account with room, in your order or by kind. It never leaves an account that has room.
+
+An account has room while every family of models has it. Where none has, the sessions decide: agy moves to an account
+where one that a limit stopped can go on. So with the week of Claude used up everywhere, a session on Gemini still
+moves to the account that has Gemini left. It never moves to one where a session at work would stop.
 
 A program that runs agy sees a refusal before the timer does. `agy-switch watch --refused limit` tells it at once,
 with `--until` and the moment in seconds since the epoch when agy named one, `--refused budget` for credits or

@@ -715,6 +715,15 @@ class Groups(Rig):
         self.assertNotIn(team("p"), (self.home / ".bashrc").read_text())
         self.assertFalse(self.call("group", "use", "own")["changed"])
 
+    def test_with_rotation_on_it_takes_the_account_with_room(self):
+        self.vendor.budgets[team("q")] = {"spend": 1, "max_budget": 9}
+        self.call("add", "--method", "gateway-key", "--name", "proxy-b", "--group", "proxy", "--field",
+                  f"base_url={self.vendor.url}", stdin=team("q") + "\n")
+        self.call("auto", "on", "--group", "proxy")
+        self.vendor.budgets[team("p")] = {"spend": 9, "max_budget": 9}
+        self.call("list", "--group", "proxy", "--refresh", env=self.later())
+        self.assertEqual(self.call("group", "use", "proxy")["message"], "Group proxy is active, on proxy-b.")
+
     def test_an_empty_group_is_refused(self):
         self.assertEqual(self.call("group", "use", "spare", status=1)["error"]["code"], "empty")
 
